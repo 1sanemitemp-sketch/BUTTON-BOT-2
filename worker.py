@@ -1,9 +1,10 @@
 """
 Per-user worker.
 
-Protyek user er nijer bot token diye ekta background task cholbe:
-user er source channel e notun post ashle (keyword match korle, ba keyword na thakle sob post),
-oi post er link niye button soho user er destination channel e post kore dey.
+Every approved user gets a background task that runs with their own bot token:
+when a new post appears in the user's source channel (and it matches the keywords,
+or the user has no keywords), the bot posts it to the user's destination channel
+with a button that links back to the original post.
 """
 
 import asyncio
@@ -26,7 +27,7 @@ import db
 
 log = logging.getLogger("worker")
 
-NOTICE_COOLDOWN = 600  # ek error er notice 10 minute e ekbar
+NOTICE_COOLDOWN = 600  # send the same kind of error notice at most once per 10 minutes
 
 DEST_PROBLEM_HINTS = (
     "chat not found",
@@ -57,7 +58,7 @@ def parse_keywords(text: str) -> List[str]:
 
 
 def matches(cfg: dict, msg) -> bool:
-    """Keyword na thakle sob message; thakle caption/text e kono ekta keyword thakle."""
+    """With no keywords every message matches; otherwise any keyword must appear in the caption/text."""
     kws = [k.lower() for k in parse_keywords(cfg.get("keywords") or "")]
     if not kws:
         return True
@@ -79,7 +80,7 @@ def make_button(text: str, url: str, style: Optional[str] = None) -> InlineKeybo
         try:
             return InlineKeyboardButton(text, url=url, style=style)
         except TypeError:
-            log.warning("python-telegram-bot e button style support nei (22.7+ lagbe)")
+            log.warning("This python-telegram-bot version has no button style support (needs 22.7+)")
     return InlineKeyboardButton(text, url=url)
 
 
@@ -132,7 +133,7 @@ class WorkerManager:
         try:
             await self.notify(user_id, text)
         except Exception:
-            log.warning("User %s ke notice pathano jay nai", user_id)
+            log.warning("Could not send a notice to user %s", user_id)
 
     async def _disable(self, user_id: int, text: str) -> None:
         db.update(user_id, enabled=0)
@@ -143,7 +144,7 @@ class WorkerManager:
 
     async def _run(self, user_id: int, drop_pending: bool) -> None:
         cfg = db.get_user(user_id)
-        if not cfg or not cfg["token"]:
+        if not cfg or not cfg["token"] or cfg.get("status") != "approved":
             return
 
         bot = Bot(cfg["token"])
@@ -157,7 +158,7 @@ class WorkerManager:
                 try:
                     if not initialized:
                         await bot.initialize()
-                        # getUpdates use korte hole webhook thakle cholbe na
+                        # getUpdates does not work while a webhook is set
                         await bot.delete_webhook(drop_pending_updates=drop_pending)
                         drop_pending = False
                         initialized = True
@@ -178,16 +179,16 @@ class WorkerManager:
                 except InvalidToken:
                     await self._disable(
                         user_id,
-                        "⚠️ Tomar bot token ar kaj korche na (revoke hoyeche?). "
-                        "Notun token diye abar Start koro.",
+                        "⚠️ Your bot token no longer works (was it revoked?). "
+                        "Send a new token and press Start again.",
                     )
                     return
                 except Conflict:
                     await self._notice(
                         user_id,
                         "conflict",
-                        "⚠️ Tomar bot er updates onno kothao (onno server/script) niye nicche. "
-                        "Oi bot ta onno jaygay bondho koro.",
+                        "⚠️ Your bot is also being polled somewhere else (another server or script). "
+                        "Stop it there so this one can work.",
                     )
                     await asyncio.sleep(30)
                 except RetryAfter as e:
@@ -208,7 +209,7 @@ class WorkerManager:
             log.info("Worker stopped: user %s", user_id)
 
     async def _post(self, bot: Bot, dest_id: int, msg, markup: InlineKeyboardMarkup) -> None:
-        """Message er type onujayi destination e post kore (formatting soho)."""
+        """Posts the message to the destination according to its type (keeping formatting)."""
         if msg.photo:
             extra = {}
             if getattr(msg, "show_caption_above_media", None):
@@ -231,7 +232,7 @@ class WorkerManager:
                 reply_markup=markup,
             )
         else:
-            # video/document/audio/sticker ityadi: Telegram nijei copy kore dey
+            # video, document, audio, sticker, etc.: let Telegram copy it
             try:
                 await bot.copy_message(
                     chat_id=dest_id,
@@ -240,7 +241,7 @@ class WorkerManager:
                     reply_markup=markup,
                 )
             except BadRequest as e:
-                # copy na hole (protected content ityadi) caption thakle text hishebe pathao
+                # If copying fails (e.g. protected content), fall back to the caption as text
                 if msg.caption and not is_dest_problem(e):
                     await bot.send_message(
                         chat_id=dest_id,
@@ -257,7 +258,12 @@ class WorkerManager:
             return
 
         cfg = db.get_user(user_id)
-        if not cfg or not cfg["enabled"] or msg.chat_id != cfg["source_id"]:
+        if (
+            not cfg
+            or not cfg["enabled"]
+            or cfg.get("status") != "approved"
+            or msg.chat_id != cfg["source_id"]
+        ):
             return
         if not matches(cfg, msg):
             return
@@ -280,13 +286,13 @@ class WorkerManager:
                     await self._notice(
                         user_id,
                         "dest",
-                        "⚠️ Destination channel e post korte parlam na: "
-                        f"{e.message}\n\nBot ke destination channel e admin banao "
-                        "(Post Messages permission soho) ar channel ID thik ache kina dekho. "
-                        "'Check Setup' button e chap dao.",
+                        "⚠️ I could not post to your destination channel: "
+                        f"{e.message}\n\nMake sure your bot is an admin of the destination channel "
+                        "(with the Post Messages permission) and that the channel ID is correct. "
+                        "Tap 'Check Setup' in the manager bot for details.",
                     )
                 else:
-                    log.info("User %s: message skip (%s)", user_id, e)
+                    log.info("User %s: message skipped (%s)", user_id, e)
                 return
             except TelegramError as e:
                 log.warning("User %s post error: %s", user_id, e)

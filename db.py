@@ -6,7 +6,7 @@ import logging
 import os
 import sqlite3
 import threading
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from cryptography.fernet import Fernet
 
@@ -15,6 +15,8 @@ log = logging.getLogger("db")
 _lock = threading.Lock()
 _conn: Optional[sqlite3.Connection] = None
 _fernet: Optional[Fernet] = None
+
+STATUSES = ("pending", "approved", "rejected", "muted")
 
 UPDATABLE = {
     "keywords",
@@ -28,24 +30,30 @@ UPDATABLE = {
     "enabled",
 }
 
+# Columns safe to show in lists (no token data)
+PUBLIC_COLS = (
+    "user_id, tg_name, tg_username, status, bot_username, "
+    "source_title, dest_title, enabled, created_at"
+)
+
 
 def init() -> None:
     global _conn, _fernet
 
     key = os.getenv("ENCRYPTION_KEY", "").strip()
     if not key:
-        # ENCRYPTION_KEY na dile manager BOT_TOKEN theke key banay,
-        # tai Railway te shudhu BOT_TOKEN dilei hoy.
+        # Without ENCRYPTION_KEY, derive the key from the manager BOT_TOKEN,
+        # so BOT_TOKEN is the only variable needed on the host.
         seed = os.getenv("BOT_TOKEN", "").strip()
         if not seed:
-            raise SystemExit("BOT_TOKEN set kora nai.")
+            raise SystemExit("BOT_TOKEN is not set.")
         key = base64.urlsafe_b64encode(
             hashlib.sha256(b"autopost-bot-v1:" + seed.encode()).digest()
         ).decode()
     try:
         _fernet = Fernet(key.encode())
     except Exception:
-        raise SystemExit("ENCRYPTION_KEY thik na. Ota muche dao ba notun key banao.")
+        raise SystemExit("ENCRYPTION_KEY is invalid. Remove it or generate a new Fernet key.")
 
     # DB path: DB_PATH > Railway Volume > local data/ folder
     path = os.getenv("DB_PATH", "").strip()
@@ -54,7 +62,7 @@ def init() -> None:
         path = os.path.join(vol, "bot.db") if vol else "data/bot.db"
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     if not os.getenv("RAILWAY_VOLUME_MOUNT_PATH") and os.getenv("RAILWAY_ENVIRONMENT"):
-        log.warning("Railway Volume nei: redeploy e sob user data muche jabe!")
+        log.warning("No Railway Volume attached: all user data will be lost on redeploy!")
     log.info("Database: %s", path)
 
     _conn = sqlite3.connect(path, check_same_thread=False)
@@ -74,15 +82,26 @@ def init() -> None:
             button_style TEXT,
             keywords     TEXT,
             enabled      INTEGER NOT NULL DEFAULT 0,
+            status       TEXT NOT NULL DEFAULT 'pending',
+            tg_name      TEXT,
+            tg_username  TEXT,
             created_at   TEXT DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
-    # purono DB te notun column na thakle add koro
+    _conn.execute("CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)")
+
+    # Add columns that an older database might be missing
     cols = {r["name"] for r in _conn.execute("PRAGMA table_info(users)")}
-    for name in ("button_style", "keywords"):
+    for name, ddl in (
+        ("button_style", "TEXT"),
+        ("keywords", "TEXT"),
+        ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("tg_name", "TEXT"),
+        ("tg_username", "TEXT"),
+    ):
         if name not in cols:
-            _conn.execute(f"ALTER TABLE users ADD COLUMN {name} TEXT")
+            _conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
     _conn.commit()
 
 
@@ -101,15 +120,32 @@ def _to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict]:
         try:
             token = _fernet.decrypt(enc.encode()).decode()
         except Exception:
-            token = None  # key change hole decrypt hobe na
+            token = None  # cannot be decrypted if the key changed
     d["token"] = token
     return d
 
 
-def ensure_user(user_id: int) -> None:
+# ---------------------------------------------------------------- users --- #
+
+
+def ensure_user(
+    user_id: int, name: Optional[str] = None, username: Optional[str] = None
+) -> bool:
+    """Creates the user as 'pending' if missing. Returns True when newly created."""
     with _lock:
-        _conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        cur = _conn.execute(
+            "INSERT OR IGNORE INTO users (user_id, status, tg_name, tg_username) "
+            "VALUES (?, 'pending', ?, ?)",
+            (user_id, name, username),
+        )
+        created = cur.rowcount == 1
+        if not created and (name is not None or username is not None):
+            _conn.execute(
+                "UPDATE users SET tg_name = ?, tg_username = ? WHERE user_id = ?",
+                (name, username, user_id),
+            )
         _conn.commit()
+    return created
 
 
 def get_user(user_id: int) -> Optional[Dict]:
@@ -118,6 +154,24 @@ def get_user(user_id: int) -> Optional[Dict]:
             "SELECT * FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
     return _to_dict(row)
+
+
+def get_status(user_id: int) -> Optional[str]:
+    with _lock:
+        row = _conn.execute(
+            "SELECT status FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return row["status"] if row else None
+
+
+def set_status(user_id: int, status: str) -> None:
+    if status not in STATUSES:
+        raise ValueError(f"Invalid status: {status}")
+    with _lock:
+        _conn.execute(
+            "UPDATE users SET status = ? WHERE user_id = ?", (status, user_id)
+        )
+        _conn.commit()
 
 
 def update(user_id: int, **fields) -> None:
@@ -136,7 +190,7 @@ def update(user_id: int, **fields) -> None:
 
 
 def set_token(user_id: int, token: str, username: Optional[str]) -> bool:
-    """False dey jodi ei token onno user already use kore."""
+    """Returns False if another user already uses this token."""
     h = _hash(token)
     enc = _fernet.encrypt(token.encode()).decode()
     with _lock:
@@ -154,18 +208,28 @@ def set_token(user_id: int, token: str, username: Optional[str]) -> bool:
     return True
 
 
-def delete_user(user_id: int) -> None:
+def reset_config(user_id: int) -> None:
+    """Clears all of the user's settings (token included) but keeps status and name."""
     with _lock:
-        _conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+        _conn.execute(
+            """
+            UPDATE users SET token_enc = NULL, token_hash = NULL, bot_username = NULL,
+                source_id = NULL, source_title = NULL, dest_id = NULL, dest_title = NULL,
+                button_text = NULL, button_style = NULL, keywords = NULL, enabled = 0
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        )
         _conn.commit()
 
 
 def enabled_user_ids() -> List[int]:
+    """Approved users with a complete setup who have pressed Start."""
     with _lock:
         rows = _conn.execute(
             """
             SELECT user_id FROM users
-            WHERE enabled = 1 AND token_enc IS NOT NULL
+            WHERE enabled = 1 AND status = 'approved' AND token_enc IS NOT NULL
               AND source_id IS NOT NULL AND dest_id IS NOT NULL
             """
         ).fetchall()
@@ -175,3 +239,35 @@ def enabled_user_ids() -> List[int]:
 def count_users() -> int:
     with _lock:
         return _conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+
+def count_by_status() -> Dict[str, int]:
+    out = {s: 0 for s in STATUSES}
+    with _lock:
+        for r in _conn.execute("SELECT status, COUNT(*) AS n FROM users GROUP BY status"):
+            out[r["status"]] = r["n"]
+    return out
+
+
+def list_users(status: str, limit: int, offset: int) -> List[Dict]:
+    with _lock:
+        rows = _conn.execute(
+            f"SELECT {PUBLIC_COLS} FROM users WHERE status = ? "
+            "ORDER BY created_at DESC, user_id DESC LIMIT ? OFFSET ?",
+            (status, limit, offset),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --------------------------------------------------------------- admins --- #
+
+
+def add_admin(user_id: int) -> None:
+    with _lock:
+        _conn.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (user_id,))
+        _conn.commit()
+
+
+def admin_ids() -> Set[int]:
+    with _lock:
+        return {r["user_id"] for r in _conn.execute("SELECT user_id FROM admins")}
