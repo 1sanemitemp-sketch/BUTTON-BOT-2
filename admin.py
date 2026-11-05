@@ -51,6 +51,7 @@ ACTIONS = {
 
 USER_COMMANDS = [
     BotCommand("start", "Open the menu"),
+    BotCommand("help", "How to set up"),
     BotCommand("cancel", "Cancel the current step"),
 ]
 ADMIN_COMMANDS = [
@@ -58,6 +59,7 @@ ADMIN_COMMANDS = [
     BotCommand("panel", "Open the admin panel"),
     BotCommand("stats", "User counts and running bots"),
     BotCommand("user", "Open one user by Telegram ID"),
+    BotCommand("help", "How to set up"),
     BotCommand("cancel", "Cancel the current step"),
 ]
 

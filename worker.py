@@ -6,10 +6,8 @@ when a new post appears in one of the user's source channels (and it matches the
 or the user has no keywords), the bot posts it to ALL of the user's destination channels
 with a button that links back to the original post.
 
-Edit Sync (optional): edits of the source post are applied to the destination posts, and when
-a source post is deleted, the destination posts are deleted too and the user is told.
-Telegram does not send bots any event when a channel post is deleted, so deletions are found by
-checking the recent source posts about once a minute.
+Edit Sync (optional): when a source post is edited (caption or text), the same edit is applied
+to its copies in the destination channels.
 """
 
 import asyncio
@@ -32,8 +30,7 @@ import db
 
 log = logging.getLogger("worker")
 
-PROBE_INTERVAL = 60  # seconds between deletion checks
-PROBE_LIMIT = 40  # newest source posts checked each time
+SEND_ATTEMPTS = 5  # tries per destination when Telegram says 'slow down' (flood limit)
 NOTICE_COOLDOWN = 600  # send the same kind of error notice at most once per 10 minutes
 
 DEST_PROBLEM_HINTS = (
@@ -84,30 +81,10 @@ def build_link(chat, message_id: int) -> str:
     return f"https://t.me/c/{chat_id}/{message_id}"
 
 
-def link_from_ids(chat_id: int, message_id: int) -> str:
-    cid = str(chat_id)
-    cid = cid[4:] if cid.startswith("-100") else cid.lstrip("-")
-    return f"https://t.me/c/{cid}/{message_id}"
-
-
-async def message_exists(bot: Bot, chat_id: int, message_id: int) -> Optional[bool]:
-    """True/False if we can tell whether the source message still exists, None if unknown.
-
-    Telegram does not tell bots about deleted channel posts, so we ask for a harmless edit
-    (clearing the buttons of a post that has none) and read the error: 'not found' means deleted.
-    """
-    try:
-        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
-        return True
-    except BadRequest as e:
-        m = (e.message or "").lower()
-        if "message to edit not found" in m or "message_id_invalid" in m:
-            return False
-        return True  # e.g. 'message is not modified' / "can't be edited": the message exists
-    except RetryAfter:
-        raise
-    except TelegramError:
-        return None
+def retry_secs(e) -> float:
+    """Seconds to wait after a flood-limit error (works with int or timedelta)."""
+    v = e.retry_after
+    return (v.total_seconds() if hasattr(v, "total_seconds") else float(v)) + 1
 
 
 def make_button(text: str, url: str, style: Optional[str] = None) -> InlineKeyboardButton:
@@ -132,7 +109,6 @@ class WorkerManager:
         self.notify = notify
         self.tasks: Dict[int, asyncio.Task] = {}
         self._last_notice: Dict[Tuple[int, str], float] = {}
-        self._missing: Dict[Tuple[int, int, int], int] = {}  # deletion checks that said 'gone'
 
     def is_running(self, user_id: int) -> bool:
         t = self.tasks.get(user_id)
@@ -187,7 +163,6 @@ class WorkerManager:
         bot = Bot(cfg["token"])
         initialized = False
         offset = None
-        last_probe = 0.0
         backoff = 1
         log.info("Worker started: user %s (@%s)", user_id, cfg.get("bot_username"))
 
@@ -212,10 +187,6 @@ class WorkerManager:
                         offset = upd.update_id + 1
                         await self._handle(bot, user_id, upd)
 
-                    if time.time() - last_probe >= PROBE_INTERVAL:
-                        last_probe = time.time()
-                        await self._check_deletes(bot, user_id)
-
                 except asyncio.CancelledError:
                     raise
                 except InvalidToken:
@@ -234,7 +205,7 @@ class WorkerManager:
                     )
                     await asyncio.sleep(30)
                 except RetryAfter as e:
-                    await asyncio.sleep(e.retry_after + 1)
+                    await asyncio.sleep(retry_secs(e))
                 except TelegramError as e:
                     log.warning("User %s telegram error: %s", user_id, e)
                     await asyncio.sleep(backoff)
@@ -306,7 +277,7 @@ class WorkerManager:
     async def _send_to_dest(self, bot: Bot, user_id: int, cfg: dict, msg, dest: dict, markup) -> None:
         dest_id = dest["id"]
         name = dest.get("title") or dest_id
-        for _ in range(2):
+        for _ in range(SEND_ATTEMPTS):
             try:
                 new_id = await self._post(bot, dest_id, msg, markup)
                 db.add_post(
@@ -316,7 +287,7 @@ class WorkerManager:
                 log.info("User %s: posted %s -> %s", user_id, build_link(msg.chat, msg.message_id), dest_id)
                 return
             except RetryAfter as e:
-                await asyncio.sleep(e.retry_after + 1)
+                await asyncio.sleep(retry_secs(e))
             except (Forbidden, BadRequest) as e:
                 if is_dest_problem(e):
                     await self._notice(
@@ -362,7 +333,7 @@ class WorkerManager:
                     log.info("User %s: edit synced to %s", user_id, r["dest_chat"])
                     break
                 except RetryAfter as e:
-                    await asyncio.sleep(e.retry_after + 1)
+                    await asyncio.sleep(retry_secs(e))
                 except BadRequest as e:
                     if "not modified" not in (e.message or "").lower():
                         log.info("User %s: edit not applied (%s)", user_id, e)
@@ -370,68 +341,6 @@ class WorkerManager:
                 except TelegramError as e:
                     log.warning("User %s edit error: %s", user_id, e)
                     break
-
-    async def _check_deletes(self, bot: Bot, user_id: int) -> None:
-        """Edit Sync: finds source posts that were deleted. A post must look deleted in two
-        checks in a row before anything is removed, so a hiccup never deletes a post by mistake."""
-        cfg = db.get_user(user_id)
-        if not cfg or not cfg["edit_sync"]:
-            return
-        for item in db.recent_source_msgs(user_id, PROBE_LIMIT):
-            chat, mid = item["source_chat"], item["source_msg"]
-            key = (user_id, chat, mid)
-            exists = await message_exists(bot, chat, mid)
-            if exists is None:
-                continue
-            if exists:
-                self._missing.pop(key, None)
-            else:
-                self._missing[key] = self._missing.get(key, 0) + 1
-                if self._missing[key] >= 2:
-                    self._missing.pop(key, None)
-                    await self._handle_deleted(bot, user_id, cfg, chat, mid)
-            await asyncio.sleep(0.15)
-
-    async def _handle_deleted(self, bot: Bot, user_id: int, cfg: dict, chat: int, mid: int) -> None:
-        rows = db.posts_for_source(user_id, chat, mid)
-        if not rows:
-            return
-        copied = False
-        removed = 0
-        for r in rows:
-            if not copied:
-                # Send a copy of the post to the owner (through their own bot) before deleting it
-                try:
-                    await bot.copy_message(
-                        chat_id=user_id, from_chat_id=r["dest_chat"], message_id=r["dest_msg"]
-                    )
-                    copied = True
-                except TelegramError:
-                    pass
-            try:
-                await bot.delete_message(chat_id=r["dest_chat"], message_id=r["dest_msg"])
-                removed += 1
-            except TelegramError as e:
-                log.info("User %s: could not delete %s/%s (%s)", user_id, r["dest_chat"], r["dest_msg"], e)
-        db.delete_posts(user_id, chat, mid)
-
-        text = (
-            "🗑 A post was deleted from your source channel, so it was deleted from "
-            f"{removed} destination post(s) too.\n\nSource post: {link_from_ids(chat, mid)}"
-        )
-        if not copied and rows[0].get("snippet"):
-            text += "\n\nPost text: " + rows[0]["snippet"]
-        try:
-            await bot.send_message(chat_id=user_id, text=text)  # through the user's own bot
-        except TelegramError:
-            hint = ""
-            if cfg.get("bot_username"):
-                hint = f"\n\n(Open @{cfg['bot_username']} and press Start once to get these notices there.)"
-            try:
-                await self.notify(user_id, text + hint)  # fallback: through the manager bot
-            except Exception:
-                log.warning("Could not tell user %s about a deleted post", user_id)
-        log.info("User %s: source post %s/%s was deleted, removed %s copies", user_id, chat, mid, removed)
 
     async def _handle(self, bot: Bot, user_id: int, upd: Update) -> None:
         is_edit = upd.edited_channel_post is not None
@@ -454,5 +363,12 @@ class WorkerManager:
             return
 
         markup = self._markup(cfg, msg)
-        for dest in cfg["dests"]:
-            await self._send_to_dest(bot, user_id, cfg, msg, dest, markup)
+        # All destinations at the same time (each channel has its own flood limit).
+        # Posts are still handled one after another, in the order they arrived.
+        results = await asyncio.gather(
+            *(self._send_to_dest(bot, user_id, cfg, msg, d, markup) for d in cfg["dests"]),
+            return_exceptions=True,
+        )
+        for r in results:
+            if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError):
+                log.warning("User %s: posting failed: %r", user_id, r)

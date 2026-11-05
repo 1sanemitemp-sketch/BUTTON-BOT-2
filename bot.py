@@ -73,9 +73,8 @@ HELP_TEXT = (
     "(files included) is copied.\n"
     "• 📰 Only Posts: ON = only photo posts and text posts are copied (no videos, files, "
     "stickers). Keywords still apply.\n"
-    "• 🔄 Edit Sync: ON = if you edit a caption/text in the source channel it is edited in the "
-    "destination too, and if you delete a source post it is deleted from the destination "
-    "and a copy is sent to your own bot (open your bot and press Start once).\n\n"
+    "• 🔄 Edit Sync: ON = if you edit a caption or text in a source channel, the same post is "
+    "edited in the destination channels too (posts copied in the last 3 days).\n\n"
     "Notes:\n"
     "• If a channel has 'Restrict saving content' turned on, you cannot forward from it. "
     "Send the channel ID (-100...) instead.\n"
@@ -375,13 +374,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("awaiting", None)
     if not await gate(update, context):
         return
-    await update.message.reply_text(
-        "Welcome! This bot posts to your channel automatically: when a new post appears "
-        "in your source channel, it is posted to your destination channel with a "
-        "'Click to Watch' button.\n\n"
-        "Use the menu below to set it up. The Help button explains each step."
-    )
     await send_menu(context, update.effective_chat.id, user.id)
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await gate(update, context):
+        return
+    await update.message.reply_text(HELP_TEXT, reply_markup=back_markup())
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -501,32 +500,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await edit_menu(q, context, uid)
 
     elif data == "toggle_sync":
-        cfg = db.get_user(uid)
-        turn_on = not cfg["edit_sync"]
-        db.update(uid, edit_sync=1 if turn_on else 0)
-        if turn_on:
-            who = f"@{cfg['bot_username']}" if cfg["bot_username"] else "your bot"
-            await q.message.reply_text(
-                "🔄 Edit Sync is ON.\n\n"
-                "• If you edit a caption or text in the source channel, the same post is edited in the destination channels.\n"
-                "• If you delete a post in the source channel, it is deleted from the destination channels too, "
-                f"and a copy of it is sent to {who} so you know.\n\n"
-                f"Please open {who} and press Start once, so it is allowed to message you.\n\n"
-                "Note: Telegram does not tell bots when a post is deleted, so deletions are found by checking "
-                "your newest 40 posts (last 3 days) about once a minute. Only posts copied while this bot is running are tracked."
-            )
+        db.update(uid, edit_sync=0 if db.get_user(uid)["edit_sync"] else 1)
         await edit_menu(q, context, uid)
 
     elif data == "toggle_only":
-        cfg = db.get_user(uid)
-        turn_on = not cfg["only_posts"]
-        db.update(uid, only_posts=1 if turn_on else 0)
-        await q.message.reply_text(
-            "📰 Only Posts is ON: only photo posts and text posts are copied (videos, files, stickers and "
-            "other messages are skipped). Keywords still apply."
-            if turn_on
-            else "📰 Only Posts is OFF: every message that matches your keywords is copied (files included)."
-        )
+        db.update(uid, only_posts=0 if db.get_user(uid)["only_posts"] else 1)
         await edit_menu(q, context, uid)
 
     elif data == "remove":
@@ -769,6 +747,7 @@ def main() -> None:
 
     private = filters.ChatType.PRIVATE
     app.add_handler(CommandHandler(["start", "settings"], cmd_start, filters=private))
+    app.add_handler(CommandHandler("help", cmd_help, filters=private))
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=private))
     app.add_handler(CommandHandler("stats", cmd_stats, filters=private))
     app.add_handler(CommandHandler(["admin", "panel"], admin.cmd_admin, filters=private))

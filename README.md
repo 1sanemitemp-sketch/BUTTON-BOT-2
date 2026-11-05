@@ -21,15 +21,12 @@ settings, mute or ban them.
   With no keywords, **every message** (files included) is copied.
 - **📰 Only Posts (ON/OFF):** ON = only photo posts and text posts are copied (no videos, files, stickers);
   keywords still apply. OFF = everything that matches the keywords is copied.
-- **🔄 Edit Sync (ON/OFF):** ON = a caption/text edit in the source channel is applied to the destination
-  posts, and a post deleted in the source channel is deleted from the destination too. A copy of the
-  deleted post is sent to the user's own bot (they must open it and press Start once); if that is not
-  possible the manager bot sends a notice. Telegram does not tell bots about deleted channel posts, so
-  deletions are found by checking the newest 40 copied posts (last 3 days) about once a minute.
+- **🔄 Edit Sync (ON/OFF):** ON = a caption or text edit in a source channel is applied to the copies in
+  the destination channels (posts copied in the last 3 days). Source deletions are not synced.
 
 ## Admin control
 
-Admins have full control. Open the panel with `/admin` (or **🛡 Admin Panel** in Settings).
+Admins have full control. Open the panel with `/panel` (or **🛡 Admin Panel** in Settings).
 
 - **Lists:** 👥 All users, ✅ Active, 🔇 Muted, 🚫 Banned. Tap a user to open their details.
 - **User details** show the name (tap it to open the profile), ID, @username, status and all of
@@ -43,7 +40,7 @@ Admins have full control. Open the panel with `/admin` (or **🛡 Admin Panel** 
 - `/panel` opens the panel (`/admin` also works, it is just not shown in the command menu). `/user <telegram id>` opens one user directly.
   `/stats` shows user counts and running bots.
 - The command menu (the `/` button in Telegram) is set automatically at startup, no BotFather step
-  needed. Everyone sees `/start` and `/cancel`; admins also see `/panel`, `/stats`, `/user`.
+  needed. Everyone sees `/start`, `/help` and `/cancel`; admins also see `/panel`, `/stats`, `/user`.
 - **Becoming an admin:** set `ADMIN_IDS` (your Telegram user ID) on Railway, then send `/start`
   once and `/admin`. Or, without any variable: send `/admin` and paste the manager bot's token
   (only the owner knows it).
@@ -86,3 +83,10 @@ BOT_TOKEN=... python bot.py
 - The bot deletes the messages in which users paste tokens.
 - Never upload `.env` or `data/` to GitHub (they are listed in `.gitignore`).
 - As the server owner you can technically decrypt every saved token, so keep your keys safe.
+
+## Many posts at once
+
+Posts are handled one after another in the order they arrived, and each post is sent to all destination
+channels at the same time. Telegram limits how fast a bot can post into one channel (about 20 messages
+per minute), so a big batch can take a while; the bot waits when Telegram asks it to slow down and
+retries, it does not drop posts.

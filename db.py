@@ -345,7 +345,7 @@ def admin_ids() -> Set[int]:
 def add_post(
     user_id: int, source_chat: int, source_msg: int, dest_chat: int, dest_msg: int, snippet: str
 ) -> None:
-    """Remembers which destination message was created from which source message."""
+    """Remembers which destination message was created from which source message (for Edit Sync)."""
     now = int(time.time())
     with _lock:
         _conn.execute(
@@ -369,23 +369,3 @@ def posts_for_source(user_id: int, source_chat: int, source_msg: int) -> List[Di
             (user_id, source_chat, source_msg),
         ).fetchall()
     return [dict(r) for r in rows]
-
-
-def recent_source_msgs(user_id: int, limit: int) -> List[Dict]:
-    """Newest source messages that were copied (distinct)."""
-    with _lock:
-        rows = _conn.execute(
-            "SELECT source_chat, source_msg, MAX(id) AS m FROM posts WHERE user_id = ? "
-            "GROUP BY source_chat, source_msg ORDER BY m DESC LIMIT ?",
-            (user_id, limit),
-        ).fetchall()
-    return [{"source_chat": r["source_chat"], "source_msg": r["source_msg"]} for r in rows]
-
-
-def delete_posts(user_id: int, source_chat: int, source_msg: int) -> None:
-    with _lock:
-        _conn.execute(
-            "DELETE FROM posts WHERE user_id = ? AND source_chat = ? AND source_msg = ?",
-            (user_id, source_chat, source_msg),
-        )
-        _conn.commit()
