@@ -5,7 +5,8 @@ channel. This server then runs their bot for them: whenever a new post appears i
 channel, it is posted to the destination channel with a button that links to the original post
 (caption formatting such as bold and quotes is preserved).
 
-New users must be approved by an admin before they can use the bot.
+Everyone can use the bot right away, no approval needed. Admins can see every user, check their
+settings, mute or ban them.
 
 ## User settings
 
@@ -18,33 +19,31 @@ New users must be approved by an admin before they can use the bot.
 
 ## Admin control
 
-When a new user sends `/start`, the admin receives a message with the user's name, ID and
-@username (tapping the name opens their profile) and **Approve** / **Reject** buttons.
-Until approved, the user cannot use the bot.
+Admins have full control. Open the panel with `/admin` (or **🛡 Admin Panel** in Settings).
 
-- **Becoming an admin:** after deploying, send `/admin` to the manager bot and paste the manager
-  bot's token (the one from BotFather). Only the owner knows this token, so nobody else can
-  become an admin. You can also list user IDs in the `ADMIN_IDS` variable.
-- `/admin`, or **🛡 Admin Panel** in Settings, shows four lists: ⏳ Pending, ✅ Approved,
-  ❌ Rejected and 🔇 Muted. Tapping a user shows their details and these buttons:
-  - Pending → Approve / Reject
-  - Approved → Mute / Reject
-  - Muted → Unmute / Reject
-  - Rejected → Approve
+- **Lists:** 👥 All users, ✅ Active, 🔇 Muted, 🚫 Banned. Tap a user to open their details.
+- **User details** show the name (tap it to open the profile), ID, @username, status and all of
+  their settings: bot, source channel, destination channel, button text and color, keywords, whether
+  their bot is running and when they joined. Tokens are never shown.
+- **Actions:** Mute / Ban (Active), Unmute / Ban (Muted), Unban (Banned), and **⏹ Stop their bot**.
 - **Mute:** the user's bot stops and the manager bot silently ignores them (no messages are sent).
-- **Reject:** the user's bot stops and the user is told. They can be approved again later
-  from the Rejected list.
-- Approving a user restarts their bot automatically if it was running before.
-- `/stats` (admins only) shows user counts and running bots.
+- **Ban:** the user's bot stops and they are told they are banned. **Unban** restores access.
+- Unmuting or unbanning restarts their bot automatically if it was running before.
+- Admins cannot be muted or banned.
+- `/user <telegram id>` opens one user directly. `/stats` shows user counts and running bots.
+- **Becoming an admin:** set `ADMIN_IDS` (your Telegram user ID) on Railway, then send `/start`
+  once and `/admin`. Or, without any variable: send `/admin` and paste the manager bot's token
+  (only the owner knows it).
 
 ## Deploy on Railway
 
 1. Put this repository on your GitHub.
 2. On railway.com choose **New Project → Deploy from GitHub repo** and select it.
-3. Under **Variables** add only one variable: `BOT_TOKEN` (the manager bot's token from @BotFather).
+3. Under **Variables** add `BOT_TOKEN` (the manager bot's token from @BotFather) and
+   `ADMIN_IDS` (your Telegram user ID, so you are the admin).
 4. **Add a Volume** with Mount Path `/data`. Without it, all user data is lost on every redeploy.
 5. When the logs show `Resumed 0 user bot(s)`, the bot is running.
-6. Send `/admin` to the bot and paste the token to become the admin.
+6. Open the manager bot, send `/start`, then `/admin`.
 
 Optional variables: `ADMIN_IDS`, `BUTTON_TEXT`, `ENCRYPTION_KEY`, `DB_PATH` (see `.env.example`).
 
@@ -61,7 +60,7 @@ BOT_TOKEN=... python bot.py
 
 ## How users set it up
 
-1. Send `/start` to the manager bot and wait for approval.
+1. Send `/start` to the manager bot.
 2. **🔑 Bot Token:** send the token of their own bot (created with @BotFather).
 3. Add their bot as an admin to both channels.
 4. **📥 Source / 📤 Dest channel:** forward a post from each channel (or send the ID or @username).

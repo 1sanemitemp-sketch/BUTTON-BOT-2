@@ -6,7 +6,7 @@ Anyone who starts this bot can:
   - set a source and a destination channel,
   - press Start.
 After that, this server runs their bot and posts automatically on their behalf.
-New users must be approved by an admin first (see admin.py).
+Everyone can use it right away; admins can see, mute and ban users (see admin.py).
 """
 
 import logging
@@ -279,45 +279,34 @@ async def resolve_channel(msg, cfg: dict) -> Tuple[Optional[int], Optional[str],
 
 
 async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Only approved users (and admins) get past this point.
+    """Everyone is allowed in, except banned and muted users.
 
-    pending  -> the request goes to the admins, the user is told to wait
-    rejected -> the user is told the request was rejected
-    muted    -> silently ignored
+    banned -> the user is told they are banned
+    muted  -> silently ignored
     """
     user = update.effective_user
     name = " ".join(p for p in (user.first_name, user.last_name) if p) or None
-    created = db.ensure_user(user.id, name, user.username)
+    db.ensure_user(user.id, name, user.username)
     status = db.get_status(user.id)
 
     if admin.is_admin(user.id):
         if status != "approved":
             db.set_status(user.id, "approved")
         return True
-    if status == "approved":
-        return True
 
     q = update.callback_query
-    if created:
-        await admin.notify_new_user(context.bot, user.id, name, user.username)
-
     if status == "muted":
         if q:
             await q.answer()
         return False
-
-    if status == "rejected":
-        text = "❌ Your request was rejected."
-    else:
-        text = (
-            "⏳ Your request has been sent to the admin. "
-            "You will get a message here once it is approved."
-        )
-    if q:
-        await q.answer(text, show_alert=True)
-    elif update.message:
-        await update.message.reply_text(text)
-    return False
+    if status == "banned":
+        text = "🚫 You are banned from using this bot."
+        if q:
+            await q.answer(text, show_alert=True)
+        elif update.message:
+            await update.message.reply_text(text)
+        return False
+    return True
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -347,8 +336,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     c = db.count_by_status()
     await update.message.reply_text(
         f"Users: {db.count_users()} "
-        f"(pending {c['pending']}, approved {c['approved']}, "
-        f"rejected {c['rejected']}, muted {c['muted']})\n"
+        f"(active {c['approved']}, muted {c['muted']}, banned {c['banned']})\n"
         f"Running bots: {_workers(context).running_count()}"
     )
 
@@ -479,7 +467,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     uid = update.effective_user.id
     awaiting = context.user_data.get("awaiting")
 
-    if awaiting == "claim":  # becoming admin via /admin: no approval needed
+    if awaiting == "claim":  # becoming admin via /admin
         await admin.handle_claim(update, context)
         return
     if not await gate(update, context):
@@ -658,6 +646,7 @@ def main() -> None:
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=private))
     app.add_handler(CommandHandler("stats", cmd_stats, filters=private))
     app.add_handler(CommandHandler("admin", admin.cmd_admin, filters=private))
+    app.add_handler(CommandHandler("user", admin.cmd_user, filters=private))
     app.add_handler(CallbackQueryHandler(admin.on_admin_callback, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(private & ~filters.COMMAND, on_message))

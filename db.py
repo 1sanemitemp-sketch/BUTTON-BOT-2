@@ -16,7 +16,7 @@ _lock = threading.Lock()
 _conn: Optional[sqlite3.Connection] = None
 _fernet: Optional[Fernet] = None
 
-STATUSES = ("pending", "approved", "rejected", "muted")
+STATUSES = ("approved", "muted", "banned")  # approved = active
 
 UPDATABLE = {
     "keywords",
@@ -82,7 +82,7 @@ def init() -> None:
             button_style TEXT,
             keywords     TEXT,
             enabled      INTEGER NOT NULL DEFAULT 0,
-            status       TEXT NOT NULL DEFAULT 'pending',
+            status       TEXT NOT NULL DEFAULT 'approved',
             tg_name      TEXT,
             tg_username  TEXT,
             created_at   TEXT DEFAULT CURRENT_TIMESTAMP
@@ -96,12 +96,15 @@ def init() -> None:
     for name, ddl in (
         ("button_style", "TEXT"),
         ("keywords", "TEXT"),
-        ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("status", "TEXT NOT NULL DEFAULT 'approved'"),
         ("tg_name", "TEXT"),
         ("tg_username", "TEXT"),
     ):
         if name not in cols:
             _conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+    # Older versions had an approval step: everyone is active now, rejected -> banned
+    _conn.execute("UPDATE users SET status = 'approved' WHERE status = 'pending'")
+    _conn.execute("UPDATE users SET status = 'banned' WHERE status = 'rejected'")
     _conn.commit()
 
 
@@ -131,11 +134,11 @@ def _to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict]:
 def ensure_user(
     user_id: int, name: Optional[str] = None, username: Optional[str] = None
 ) -> bool:
-    """Creates the user as 'pending' if missing. Returns True when newly created."""
+    """Creates the user as active ('approved') if missing. Returns True when newly created."""
     with _lock:
         cur = _conn.execute(
             "INSERT OR IGNORE INTO users (user_id, status, tg_name, tg_username) "
-            "VALUES (?, 'pending', ?, ?)",
+            "VALUES (?, 'approved', ?, ?)",
             (user_id, name, username),
         )
         created = cur.rowcount == 1
@@ -249,12 +252,14 @@ def count_by_status() -> Dict[str, int]:
     return out
 
 
-def list_users(status: str, limit: int, offset: int) -> List[Dict]:
+def list_users(status: Optional[str], limit: int, offset: int) -> List[Dict]:
+    """status=None lists every user."""
+    where, args = ("WHERE status = ? ", [status]) if status else ("", [])
     with _lock:
         rows = _conn.execute(
-            f"SELECT {PUBLIC_COLS} FROM users WHERE status = ? "
+            f"SELECT {PUBLIC_COLS} FROM users {where}"
             "ORDER BY created_at DESC, user_id DESC LIMIT ? OFFSET ?",
-            (status, limit, offset),
+            (*args, limit, offset),
         ).fetchall()
     return [dict(r) for r in rows]
 

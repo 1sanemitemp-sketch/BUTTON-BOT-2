@@ -1,10 +1,15 @@
 """
-Admin panel: approve, reject and mute users.
+Admin panel: see every user, check their settings, mute or ban them.
 
 How to become an admin:
-  - list your Telegram user ID in the ADMIN_IDS env variable (optional), or
+  - list your Telegram user ID in the ADMIN_IDS env variable (recommended), or
   - send /admin to the manager bot and paste the manager bot's token
     (only the owner knows it).
+
+Admin commands:
+  /admin        open the admin panel
+  /user <id>    open one user directly by Telegram ID
+  /stats        user counts and running bots
 """
 
 import hmac
@@ -28,18 +33,19 @@ PAGE_SIZE = 8
 HTML = ParseMode.HTML
 
 TITLES = {
-    "pending": "⏳ Pending",
-    "approved": "✅ Approved",
-    "rejected": "❌ Rejected",
+    "all": "👥 All users",
+    "approved": "✅ Active",
     "muted": "🔇 Muted",
+    "banned": "🚫 Banned",
 }
+ICONS = {"approved": "✅", "muted": "🔇", "banned": "🚫"}
+STYLE_NAMES = {None: "Default", "success": "Green", "primary": "Blue", "danger": "Red"}
 
 # status -> buttons to show (label, new status)
 ACTIONS = {
-    "pending": [("✅ Approve", "approved"), ("❌ Reject", "rejected")],
-    "approved": [("🔇 Mute", "muted"), ("❌ Reject", "rejected")],
-    "muted": [("🔊 Unmute", "approved"), ("❌ Reject", "rejected")],
-    "rejected": [("✅ Approve", "approved")],
+    "approved": [("🔇 Mute", "muted"), ("🚫 Ban", "banned")],
+    "muted": [("🔊 Unmute", "approved"), ("🚫 Ban", "banned")],
+    "banned": [("♻️ Unban", "approved")],
 }
 
 
@@ -71,19 +77,13 @@ def _link(u: Dict) -> str:
     return f'<a href="tg://user?id={u["user_id"]}">{html.escape(_name(u))}</a>'
 
 
-def _label(u: Dict) -> str:
+def _label(u: Dict, with_icon: bool) -> str:
     s = _name(u)
     if u.get("tg_username"):
         s += f" @{u['tg_username']}"
+    if with_icon:
+        s = ICONS.get(u.get("status"), "") + " " + s
     return s[:40]
-
-
-def _basic(u: Dict) -> str:
-    lines = [f"👤 {_link(u)}", f"🆔 <code>{u['user_id']}</code>"]
-    lines.append(
-        f"🔗 @{html.escape(u['tg_username'])}" if u.get("tg_username") else "🔗 no username"
-    )
-    return "\n".join(lines)
 
 
 def _running(context: ContextTypes.DEFAULT_TYPE, uid: int) -> bool:
@@ -99,13 +99,11 @@ def render_home():
     total = sum(c.values())
     text = f"🛡 <b>Admin Panel</b>\n\nTotal users: {total}"
     rows = [
+        [Btn(f"{TITLES['all']} ({total})", callback_data="adm:l:all:0")],
         [
-            Btn(f"{TITLES['pending']} ({c['pending']})", callback_data="adm:l:pending:0"),
             Btn(f"{TITLES['approved']} ({c['approved']})", callback_data="adm:l:approved:0"),
-        ],
-        [
-            Btn(f"{TITLES['rejected']} ({c['rejected']})", callback_data="adm:l:rejected:0"),
             Btn(f"{TITLES['muted']} ({c['muted']})", callback_data="adm:l:muted:0"),
+            Btn(f"{TITLES['banned']} ({c['banned']})", callback_data="adm:l:banned:0"),
         ],
         [Btn("« Settings", callback_data="menu")],
     ]
@@ -113,16 +111,18 @@ def render_home():
 
 
 def render_list(status: str, page: int):
-    users = db.list_users(status, PAGE_SIZE + 1, page * PAGE_SIZE)
+    users = db.list_users(None if status == "all" else status, PAGE_SIZE + 1, page * PAGE_SIZE)
     has_next = len(users) > PAGE_SIZE
     users = users[:PAGE_SIZE]
 
     if users:
-        text = f"{TITLES[status]} users (page {page + 1})\n\nTap a user to see details:"
+        text = f"{TITLES[status]} (page {page + 1})\n\nTap a user to see details and settings:"
     else:
         text = f"{TITLES[status]}: no users."
 
-    rows = [[Btn(_label(u), callback_data=f"adm:u:{u['user_id']}")] for u in users]
+    rows = [
+        [Btn(_label(u, status == "all"), callback_data=f"adm:u:{u['user_id']}")] for u in users
+    ]
     nav = []
     if page > 0:
         nav.append(Btn("« Prev", callback_data=f"adm:l:{status}:{page - 1}"))
@@ -140,22 +140,39 @@ def render_user(context: ContextTypes.DEFAULT_TYPE, uid: int):
         return "User not found.", Markup([[Btn("« Admin Panel", callback_data="adm:home")]])
 
     status = u["status"]
+    running = _running(context, uid)
+    button = html.escape(u.get("button_text") or "Click to Watch")
+    style = STYLE_NAMES.get(u.get("button_style"), "Default")
+    keywords = html.escape(u.get("keywords") or "none (every post is copied)")
+    username = f"@{html.escape(u['tg_username'])}" if u.get("tg_username") else "no username"
+    src = html.escape(u.get("source_title") or "") or "not set"
+    dst = html.escape(u.get("dest_title") or "") or "not set"
+
     lines = [
-        _basic(u),
-        f"📌 Status: {TITLES[status]}",
+        f"👤 {_link(u)}",
+        f"🆔 <code>{u['user_id']}</code>",
+        f"🔗 {username}",
+        f"📌 Status: {TITLES.get(status, status)}",
+        "",
+        "<b>Settings</b>",
         f"🤖 Bot: {'@' + html.escape(u['bot_username']) if u.get('bot_username') else 'not set'}",
-        f"📥 Source: {html.escape(u['source_title'] or '') or (u['source_id'] or 'not set')}",
-        f"📤 Dest: {html.escape(u['dest_title'] or '') or (u['dest_id'] or 'not set')}",
-        f"▶️ Running: {'yes' if _running(context, uid) else 'no'}",
+        f"📥 Source: {src}" + (f" (<code>{u['source_id']}</code>)" if u.get("source_id") else ""),
+        f"📤 Dest: {dst}" + (f" (<code>{u['dest_id']}</code>)" if u.get("dest_id") else ""),
+        f"🔘 Button: {button} ({style})",
+        f"🔎 Keywords: {keywords}",
+        f"▶️ Running: {'yes' if running else 'no'}",
         f"🕒 Joined: {u.get('created_at') or '?'} UTC",
     ]
-    rows = [
-        [Btn(label, callback_data=f"adm:s:{uid}:{new}") for label, new in ACTIONS[status]],
+    rows = [[Btn(label, callback_data=f"adm:s:{uid}:{new}") for label, new in ACTIONS[status]]]
+    if running:
+        rows.append([Btn("⏹ Stop their bot", callback_data=f"adm:x:{uid}")])
+    rows.append(
         [
-            Btn(f"« {TITLES[status]} list", callback_data=f"adm:l:{status}:0"),
+            Btn("🔄 Refresh", callback_data=f"adm:u:{uid}"),
+            Btn(f"« {TITLES[status]}", callback_data=f"adm:l:{status}:0"),
             Btn("« Panel", callback_data="adm:home"),
-        ],
-    ]
+        ]
+    )
     return "\n".join(lines), Markup(rows)
 
 
@@ -181,42 +198,23 @@ async def apply_status(context: ContextTypes.DEFAULT_TYPE, uid: int, new: str) -
     workers = context.application.bot_data.get("workers")
     if workers:
         if new != "approved":
-            await workers.stop(uid)
+            await workers.stop(uid)  # muted or banned: their bot stops
         else:
             cfg = db.get_user(uid)
             if cfg and cfg["enabled"] and cfg["token"] and cfg["source_id"] and cfg["dest_id"]:
-                await workers.start(uid)
+                await workers.start(uid)  # unmuted or unbanned: their bot resumes
 
-    # Muting and unmuting are silent; approving and rejecting notify the user
+    # Muting and unmuting are silent; banning and unbanning notify the user
     text: Optional[str] = None
-    if new == "approved" and old in ("pending", "rejected"):
-        text = "✅ Your request was approved! Send /start to begin setting up."
-    elif new == "rejected":
-        text = "❌ Your request was rejected."
+    if new == "banned":
+        text = "🚫 You have been banned from using this bot."
+    elif new == "approved" and old == "banned":
+        text = "✅ Your access was restored. Send /start to continue."
     if text:
         try:
             await context.bot.send_message(uid, text)
         except TelegramError:
             pass  # the user may have blocked the bot
-
-
-async def notify_new_user(bot, uid: int, name: Optional[str], username: Optional[str]) -> None:
-    u = {"user_id": uid, "tg_name": name, "tg_username": username}
-    text = "🆕 <b>New user request</b>\n\n" + _basic(u)
-    markup = Markup(
-        [
-            [
-                Btn("✅ Approve", callback_data=f"adm:s:{uid}:approved"),
-                Btn("❌ Reject", callback_data=f"adm:s:{uid}:rejected"),
-            ],
-            [Btn("👤 Details", callback_data=f"adm:u:{uid}")],
-        ]
-    )
-    for aid in admin_ids():
-        try:
-            await bot.send_message(aid, text, parse_mode=HTML, reply_markup=markup)
-        except TelegramError:
-            log.warning("Could not notify admin %s (have they started the bot?)", aid)
 
 
 # ------------------------------------------------------------- handlers --- #
@@ -232,6 +230,20 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "🛡 To become an admin, paste this manager bot's token (the one from BotFather). "
         "I will delete the message right away.\n\nSend /cancel to go back."
+    )
+
+
+async def cmd_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/user <telegram id>: open one user directly (admins only)."""
+    if not is_admin(update.effective_user.id):
+        return
+    arg = context.args[0] if context.args else ""
+    if not arg.isdigit():
+        await update.message.reply_text("Usage: /user <telegram user id>\nExample: /user 123456789")
+        return
+    text, markup = render_user(context, int(arg))
+    await update.message.reply_text(
+        text, reply_markup=markup, parse_mode=HTML, disable_web_page_preview=True
     )
 
 
@@ -279,9 +291,9 @@ async def on_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await q.answer()
             await _edit(q, *render_home())
 
-        elif action == "l":  # adm:l:<status>:<page>
+        elif action == "l":  # adm:l:<all|status>:<page>
             status, page = parts[2], int(parts[3])
-            if status not in db.STATUSES:
+            if status not in TITLES:
                 await q.answer()
                 return
             await q.answer()
@@ -297,10 +309,23 @@ async def on_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 await q.answer()
                 return
             if is_admin(uid) and new != "approved":
-                await q.answer("An admin cannot be rejected or muted.", show_alert=True)
+                await q.answer("An admin cannot be muted or banned.", show_alert=True)
                 return
             await apply_status(context, uid, new)
             await q.answer("Done ✅")
+            await _edit(q, *render_user(context, uid))
+
+        elif action == "x":  # adm:x:<uid>  stop the user's bot
+            uid = int(parts[2])
+            workers = context.application.bot_data.get("workers")
+            if workers:
+                await workers.stop(uid)
+            db.update(uid, enabled=0)
+            try:
+                await context.bot.send_message(uid, "⏹ Your bot was stopped by the admin.")
+            except TelegramError:
+                pass
+            await q.answer("Stopped ✅")
             await _edit(q, *render_user(context, uid))
 
         else:
