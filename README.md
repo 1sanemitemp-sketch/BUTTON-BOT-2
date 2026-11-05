@@ -13,6 +13,7 @@ settings, mute or ban them.
 - **Bot Token / Source channel / Destination channel**
 - **Button Text:** defaults to `Click to Watch`, can be changed.
 - **Button Color:** Default, Green, Blue or Red (the same for every post). Shown in recent Telegram apps.
+  The color choices in the settings menu are shown in their own colors too.
 - **Keywords:** only posts whose caption contains one of these words are copied
   (several keywords separated by commas, case-insensitive).
   With no keywords, **every message** (files included) is copied.
@@ -30,7 +31,10 @@ Admins have full control. Open the panel with `/admin` (or **🛡 Admin Panel** 
 - **Ban:** the user's bot stops and they are told they are banned. **Unban** restores access.
 - Unmuting or unbanning restarts their bot automatically if it was running before.
 - Admins cannot be muted or banned.
-- `/user <telegram id>` opens one user directly. `/stats` shows user counts and running bots.
+- `/panel` (same as `/admin`) opens the panel. `/user <telegram id>` opens one user directly.
+  `/stats` shows user counts and running bots.
+- The command menu (the `/` button in Telegram) is set automatically at startup, no BotFather step
+  needed. Everyone sees `/start` and `/cancel`; admins also see `/panel`, `/admin`, `/stats`, `/user`.
 - **Becoming an admin:** set `ADMIN_IDS` (your Telegram user ID) on Railway, then send `/start`
   once and `/admin`. Or, without any variable: send `/admin` and paste the manager bot's token
   (only the owner knows it).

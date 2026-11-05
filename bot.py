@@ -177,6 +177,16 @@ def render_menu(uid: int, running: bool):
     return text, InlineKeyboardMarkup(rows)
 
 
+def styled(text: str, data: str, style=None) -> InlineKeyboardButton:
+    """Callback button with an optional color: success (green), primary (blue), danger (red)."""
+    if style:
+        try:
+            return InlineKeyboardButton(text, callback_data=data, style=style)
+        except TypeError:
+            pass  # old python-telegram-bot without button styles: plain button
+    return InlineKeyboardButton(text, callback_data=data)
+
+
 def back_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("« Menu", callback_data="menu")]])
 
@@ -381,11 +391,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         markup = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton(lab("Default", None), callback_data="color_default")],
+                [styled(lab("Default", None), "color_default")],
                 [
-                    InlineKeyboardButton(lab("🟢 Green", "success"), callback_data="color_green"),
-                    InlineKeyboardButton(lab("🔵 Blue", "primary"), callback_data="color_blue"),
-                    InlineKeyboardButton(lab("🔴 Red", "danger"), callback_data="color_red"),
+                    styled(lab("Green", "success"), "color_green", "success"),
+                    styled(lab("Blue", "primary"), "color_blue", "primary"),
+                    styled(lab("Red", "danger"), "color_red", "danger"),
                 ],
                 [InlineKeyboardButton("« Menu", callback_data="menu")],
             ]
@@ -601,6 +611,7 @@ async def post_init(app: Application) -> None:
     for uid in ids:
         await workers.start(uid)
     log.info("Resumed %d user bot(s)", len(ids))
+    await admin.setup_commands(app.bot)  # command menu: set automatically, no BotFather needed
 
 
 async def post_shutdown(app: Application) -> None:
@@ -645,7 +656,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["start", "settings"], cmd_start, filters=private))
     app.add_handler(CommandHandler("cancel", cmd_cancel, filters=private))
     app.add_handler(CommandHandler("stats", cmd_stats, filters=private))
-    app.add_handler(CommandHandler("admin", admin.cmd_admin, filters=private))
+    app.add_handler(CommandHandler(["admin", "panel"], admin.cmd_admin, filters=private))
     app.add_handler(CommandHandler("user", admin.cmd_user, filters=private))
     app.add_handler(CallbackQueryHandler(admin.on_admin_callback, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_button))

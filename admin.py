@@ -7,7 +7,7 @@ How to become an admin:
     (only the owner knows it).
 
 Admin commands:
-  /admin        open the admin panel
+  /admin, /panel  open the admin panel
   /user <id>    open one user directly by Telegram ID
   /stats        user counts and running bots
 """
@@ -20,7 +20,7 @@ from typing import Dict, Optional, Set
 
 from telegram import InlineKeyboardButton as Btn
 from telegram import InlineKeyboardMarkup as Markup
-from telegram import Update
+from telegram import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
@@ -47,6 +47,20 @@ ACTIONS = {
     "muted": [("🔊 Unmute", "approved"), ("🚫 Ban", "banned")],
     "banned": [("♻️ Unban", "approved")],
 }
+
+
+USER_COMMANDS = [
+    BotCommand("start", "Open the menu"),
+    BotCommand("cancel", "Cancel the current step"),
+]
+ADMIN_COMMANDS = [
+    BotCommand("start", "Open the menu"),
+    BotCommand("panel", "Open the admin panel"),
+    BotCommand("admin", "Open the admin panel"),
+    BotCommand("stats", "User counts and running bots"),
+    BotCommand("user", "Open one user by Telegram ID"),
+    BotCommand("cancel", "Cancel the current step"),
+]
 
 
 # ------------------------------------------------------------- helpers --- #
@@ -217,6 +231,24 @@ async def apply_status(context: ContextTypes.DEFAULT_TYPE, uid: int, new: str) -
             pass  # the user may have blocked the bot
 
 
+async def set_admin_commands(bot, uid: int) -> None:
+    """Shows the admin commands in the Telegram command menu of this admin only."""
+    try:
+        await bot.set_my_commands(ADMIN_COMMANDS, scope=BotCommandScopeChat(uid))
+    except TelegramError as e:
+        log.warning("Could not set admin commands for %s: %s", uid, e)
+
+
+async def setup_commands(bot) -> None:
+    """Sets the command menu automatically, no need to use BotFather."""
+    try:
+        await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
+    except TelegramError as e:
+        log.warning("Could not set the default commands: %s", e)
+    for uid in admin_ids():
+        await set_admin_commands(bot, uid)
+
+
 # ------------------------------------------------------------- handlers --- #
 
 
@@ -267,6 +299,7 @@ async def handle_claim(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     db.ensure_user(user.id, name, user.username)
     db.add_admin(user.id)
     db.set_status(user.id, "approved")
+    await set_admin_commands(context.bot, user.id)
 
     panel, markup = render_home()
     await context.bot.send_message(
