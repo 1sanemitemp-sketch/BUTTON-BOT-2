@@ -7,7 +7,7 @@ How to become an admin:
     (only the owner knows it).
 
 Admin commands:
-  /admin, /panel  open the admin panel
+  /panel          open the admin panel (/admin works too, it is just not in the command menu)
   /user <id>    open one user directly by Telegram ID
   /stats        user counts and running bots
 """
@@ -56,7 +56,6 @@ USER_COMMANDS = [
 ADMIN_COMMANDS = [
     BotCommand("start", "Open the menu"),
     BotCommand("panel", "Open the admin panel"),
-    BotCommand("admin", "Open the admin panel"),
     BotCommand("stats", "User counts and running bots"),
     BotCommand("user", "Open one user by Telegram ID"),
     BotCommand("cancel", "Cancel the current step"),
@@ -159,8 +158,12 @@ def render_user(context: ContextTypes.DEFAULT_TYPE, uid: int):
     style = STYLE_NAMES.get(u.get("button_style"), "Default")
     keywords = html.escape(u.get("keywords") or "none (every post is copied)")
     username = f"@{html.escape(u['tg_username'])}" if u.get("tg_username") else "no username"
-    src = html.escape(u.get("source_title") or "") or "not set"
-    dst = html.escape(u.get("dest_title") or "") or "not set"
+    def chans(items) -> str:
+        if not items:
+            return "not set"
+        return ", ".join(
+            f"{html.escape(c.get('title') or '')} (<code>{c['id']}</code>)".strip() for c in items
+        )
 
     lines = [
         f"👤 {_link(u)}",
@@ -170,10 +173,12 @@ def render_user(context: ContextTypes.DEFAULT_TYPE, uid: int):
         "",
         "<b>Settings</b>",
         f"🤖 Bot: {'@' + html.escape(u['bot_username']) if u.get('bot_username') else 'not set'}",
-        f"📥 Source: {src}" + (f" (<code>{u['source_id']}</code>)" if u.get("source_id") else ""),
-        f"📤 Dest: {dst}" + (f" (<code>{u['dest_id']}</code>)" if u.get("dest_id") else ""),
+        f"📥 Sources ({len(u['sources'])}): {chans(u['sources'])}",
+        f"📤 Destinations ({len(u['dests'])}): {chans(u['dests'])}",
         f"🔘 Button: {button} ({style})",
         f"🔎 Keywords: {keywords}",
+        f"🔄 Edit Sync: {'ON' if u['edit_sync'] else 'OFF'}",
+        f"📰 Only Posts: {'ON' if u['only_posts'] else 'OFF'}",
         f"▶️ Running: {'yes' if running else 'no'}",
         f"🕒 Joined: {u.get('created_at') or '?'} UTC",
     ]
@@ -215,7 +220,7 @@ async def apply_status(context: ContextTypes.DEFAULT_TYPE, uid: int, new: str) -
             await workers.stop(uid)  # muted or banned: their bot stops
         else:
             cfg = db.get_user(uid)
-            if cfg and cfg["enabled"] and cfg["token"] and cfg["source_id"] and cfg["dest_id"]:
+            if cfg and cfg["enabled"] and cfg["token"] and cfg["sources"] and cfg["dests"]:
                 await workers.start(uid)  # unmuted or unbanned: their bot resumes
 
     # Muting and unmuting are silent; banning and unbanning notify the user

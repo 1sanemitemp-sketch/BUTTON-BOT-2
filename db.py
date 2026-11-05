@@ -2,10 +2,12 @@
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import sqlite3
 import threading
+import time
 from typing import Dict, List, Optional, Set
 
 from cryptography.fernet import Fernet
@@ -17,6 +19,9 @@ _conn: Optional[sqlite3.Connection] = None
 _fernet: Optional[Fernet] = None
 
 STATUSES = ("approved", "muted", "banned")  # approved = active
+MAX_CHANNELS = 5  # max source channels and max destination channels per user
+KEEP_ROWS = 300  # tracked posts kept per user (for Edit Sync)
+KEEP_SECONDS = 3 * 24 * 3600
 
 UPDATABLE = {
     "keywords",
@@ -28,6 +33,10 @@ UPDATABLE = {
     "dest_title",
     "button_text",
     "enabled",
+    "sources",
+    "dests",
+    "edit_sync",
+    "only_posts",
 }
 
 # Columns safe to show in lists (no token data)
@@ -99,9 +108,47 @@ def init() -> None:
         ("status", "TEXT NOT NULL DEFAULT 'approved'"),
         ("tg_name", "TEXT"),
         ("tg_username", "TEXT"),
+        ("sources", "TEXT"),
+        ("dests", "TEXT"),
+        ("edit_sync", "INTEGER NOT NULL DEFAULT 0"),
+        ("only_posts", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in cols:
             _conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+    # Older versions had a single source/destination channel: move them into the lists
+    for r in _conn.execute(
+        "SELECT user_id, source_id, source_title, dest_id, dest_title FROM users"
+    ).fetchall():
+        if r["source_id"]:
+            _conn.execute(
+                "UPDATE users SET sources = ? WHERE user_id = ? AND sources IS NULL",
+                (json.dumps([{"id": r["source_id"], "title": r["source_title"]}]), r["user_id"]),
+            )
+        if r["dest_id"]:
+            _conn.execute(
+                "UPDATE users SET dests = ? WHERE user_id = ? AND dests IS NULL",
+                (json.dumps([{"id": r["dest_id"], "title": r["dest_title"]}]), r["user_id"]),
+            )
+
+    # Posts that were copied (needed for Edit Sync: edits and deletions)
+    _conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS posts (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL,
+            source_chat INTEGER NOT NULL,
+            source_msg  INTEGER NOT NULL,
+            dest_chat   INTEGER NOT NULL,
+            dest_msg    INTEGER NOT NULL,
+            snippet     TEXT,
+            created_at  INTEGER NOT NULL
+        )
+        """
+    )
+    _conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_posts_src ON posts (user_id, source_chat, source_msg)"
+    )
+
     # Older versions had an approval step: everyone is active now, rejected -> banned
     _conn.execute("UPDATE users SET status = 'approved' WHERE status = 'pending'")
     _conn.execute("UPDATE users SET status = 'banned' WHERE status = 'rejected'")
@@ -125,6 +172,13 @@ def _to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict]:
         except Exception:
             token = None  # cannot be decrypted if the key changed
     d["token"] = token
+    for k in ("sources", "dests"):
+        try:
+            d[k] = json.loads(d.get(k) or "[]")
+        except ValueError:
+            d[k] = []
+    d["edit_sync"] = bool(d.get("edit_sync"))
+    d["only_posts"] = bool(d.get("only_posts"))
     return d
 
 
@@ -183,6 +237,10 @@ def update(user_id: int, **fields) -> None:
     bad = set(fields) - UPDATABLE
     if bad:
         raise ValueError(f"Invalid fields: {bad}")
+    fields = {
+        k: (json.dumps(v) if k in ("sources", "dests") and isinstance(v, list) else v)
+        for k, v in fields.items()
+    }
     cols = ", ".join(f"{k} = ?" for k in fields)
     with _lock:
         _conn.execute(
@@ -218,11 +276,13 @@ def reset_config(user_id: int) -> None:
             """
             UPDATE users SET token_enc = NULL, token_hash = NULL, bot_username = NULL,
                 source_id = NULL, source_title = NULL, dest_id = NULL, dest_title = NULL,
+                sources = NULL, dests = NULL, edit_sync = 0, only_posts = 0,
                 button_text = NULL, button_style = NULL, keywords = NULL, enabled = 0
             WHERE user_id = ?
             """,
             (user_id,),
         )
+        _conn.execute("DELETE FROM posts WHERE user_id = ?", (user_id,))
         _conn.commit()
 
 
@@ -233,7 +293,8 @@ def enabled_user_ids() -> List[int]:
             """
             SELECT user_id FROM users
             WHERE enabled = 1 AND status = 'approved' AND token_enc IS NOT NULL
-              AND source_id IS NOT NULL AND dest_id IS NOT NULL
+              AND sources IS NOT NULL AND sources != '[]'
+              AND dests IS NOT NULL AND dests != '[]'
             """
         ).fetchall()
     return [r["user_id"] for r in rows]
@@ -276,3 +337,55 @@ def add_admin(user_id: int) -> None:
 def admin_ids() -> Set[int]:
     with _lock:
         return {r["user_id"] for r in _conn.execute("SELECT user_id FROM admins")}
+
+
+# ---------------------------------------------------------------- posts --- #
+
+
+def add_post(
+    user_id: int, source_chat: int, source_msg: int, dest_chat: int, dest_msg: int, snippet: str
+) -> None:
+    """Remembers which destination message was created from which source message."""
+    now = int(time.time())
+    with _lock:
+        _conn.execute(
+            "INSERT INTO posts (user_id, source_chat, source_msg, dest_chat, dest_msg, snippet, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, source_chat, source_msg, dest_chat, dest_msg, (snippet or "")[:200], now),
+        )
+        _conn.execute(
+            "DELETE FROM posts WHERE user_id = ? AND (created_at < ? OR id NOT IN "
+            "(SELECT id FROM posts WHERE user_id = ? ORDER BY id DESC LIMIT ?))",
+            (user_id, now - KEEP_SECONDS, user_id, KEEP_ROWS),
+        )
+        _conn.commit()
+
+
+def posts_for_source(user_id: int, source_chat: int, source_msg: int) -> List[Dict]:
+    with _lock:
+        rows = _conn.execute(
+            "SELECT dest_chat, dest_msg, snippet FROM posts "
+            "WHERE user_id = ? AND source_chat = ? AND source_msg = ?",
+            (user_id, source_chat, source_msg),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def recent_source_msgs(user_id: int, limit: int) -> List[Dict]:
+    """Newest source messages that were copied (distinct)."""
+    with _lock:
+        rows = _conn.execute(
+            "SELECT source_chat, source_msg, MAX(id) AS m FROM posts WHERE user_id = ? "
+            "GROUP BY source_chat, source_msg ORDER BY m DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    return [{"source_chat": r["source_chat"], "source_msg": r["source_msg"]} for r in rows]
+
+
+def delete_posts(user_id: int, source_chat: int, source_msg: int) -> None:
+    with _lock:
+        _conn.execute(
+            "DELETE FROM posts WHERE user_id = ? AND source_chat = ? AND source_msg = ?",
+            (user_id, source_chat, source_msg),
+        )
+        _conn.commit()
