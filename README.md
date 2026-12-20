@@ -90,3 +90,16 @@ Posts are handled one after another in the order they arrived, and each post is 
 channels at the same time. Telegram limits how fast a bot can post into one channel (about 20 messages
 per minute), so a big batch can take a while; the bot waits when Telegram asks it to slow down and
 retries, it does not drop posts.
+
+## Keeping data safe: Volume or MongoDB
+
+User data must survive redeploys. Use **one** of these:
+
+- **Railway Volume** mounted at `/data` (automatic, nothing else to set), or
+- **MongoDB**: set the variable `MONGO_URL` (MongoDB Atlas connection string). The bot keeps working
+  with its fast local database and saves every change to MongoDB in the background. On startup it
+  restores everything from MongoDB, so no Volume is needed. Optional: `MONGO_DB` (database name).
+
+Only users, settings (tokens stay encrypted) and admins are saved to MongoDB. The short list of recently
+copied posts (used by Edit Sync) is local only, so after a redeploy without a Volume, edits of posts
+copied before the redeploy are not synced. Never commit `MONGO_URL` to the repo.

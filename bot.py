@@ -711,6 +711,7 @@ async def post_shutdown(app: Application) -> None:
     workers = app.bot_data.get("workers")
     if workers:
         await workers.stop_all()
+    db.flush()  # save any last changes to MongoDB (if MONGO_URL is set)
 
 
 def start_health_server() -> None:
