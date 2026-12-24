@@ -1,9 +1,9 @@
 """
-Per-user worker.
+Per-bot worker.
 
-Every approved user gets a background task that runs with their own bot token:
-when a new post appears in one of the user's source channels (and it matches the keywords,
-or the user has no keywords), the bot posts it to ALL of the user's destination channels
+Every bot that an approved user added and started gets a background task that runs with that
+bot's own token: when a new post appears in one of the bot's source channels (and it matches the
+keywords, or there are no keywords), the bot posts it to ALL of its destination channels
 with a button that links back to the original post.
 
 Edit Sync (optional): when a source post is edited (caption or text), the same edit is applied
@@ -105,26 +105,31 @@ def is_dest_problem(e: TelegramError) -> bool:
 
 
 class WorkerManager:
+    """Runs one polling task per bot (keyed by bot_id)."""
+
     def __init__(self, notify: Callable[[int, str], Awaitable[None]]):
-        self.notify = notify
+        self.notify = notify  # notify(user_id, text): message from the manager bot to the owner
         self.tasks: Dict[int, asyncio.Task] = {}
         self._last_notice: Dict[Tuple[int, str], float] = {}
 
-    def is_running(self, user_id: int) -> bool:
-        t = self.tasks.get(user_id)
+    def is_running(self, bot_id: int) -> bool:
+        t = self.tasks.get(bot_id)
         return t is not None and not t.done()
 
     def running_count(self) -> int:
         return sum(1 for t in self.tasks.values() if not t.done())
 
-    async def start(self, user_id: int, drop_pending: bool = False) -> None:
-        await self.stop(user_id)
-        self.tasks[user_id] = asyncio.create_task(
-            self._run(user_id, drop_pending), name=f"worker-{user_id}"
+    def running_for(self, user_id: int) -> int:
+        return sum(1 for b in db.bots_of(user_id) if self.is_running(b["bot_id"]))
+
+    async def start(self, bot_id: int, drop_pending: bool = False) -> None:
+        await self.stop(bot_id)
+        self.tasks[bot_id] = asyncio.create_task(
+            self._run(bot_id, drop_pending), name=f"worker-{bot_id}"
         )
 
-    async def stop(self, user_id: int) -> None:
-        task = self.tasks.pop(user_id, None)
+    async def stop(self, bot_id: int) -> None:
+        task = self.tasks.pop(bot_id, None)
         if task and not task.done():
             task.cancel()
             try:
@@ -132,9 +137,20 @@ class WorkerManager:
             except (asyncio.CancelledError, Exception):
                 pass
 
+    async def stop_user(self, user_id: int) -> None:
+        """Stops every bot of a user (muted or banned)."""
+        for b in db.bots_of(user_id):
+            await self.stop(b["bot_id"])
+
+    async def start_user(self, user_id: int) -> None:
+        """Starts every bot of a user that was running before (unmuted or unbanned)."""
+        for b in db.bots_of(user_id):
+            if b["enabled"] and b["sources"] and b["dests"]:
+                await self.start(b["bot_id"])
+
     async def stop_all(self) -> None:
-        for uid in list(self.tasks):
-            await self.stop(uid)
+        for bid in list(self.tasks):
+            await self.stop(bid)
 
     # ------------------------------------------------------------------ #
 
@@ -148,23 +164,25 @@ class WorkerManager:
         except Exception:
             log.warning("Could not send a notice to user %s", user_id)
 
-    async def _disable(self, user_id: int, text: str) -> None:
-        db.update(user_id, enabled=0)
+    async def _disable(self, bot_id: int, user_id: int, text: str) -> None:
+        db.update_bot(bot_id, enabled=0)
         try:
             await self.notify(user_id, text)
         except Exception:
             pass
 
-    async def _run(self, user_id: int, drop_pending: bool) -> None:
-        cfg = db.get_user(user_id)
-        if not cfg or not cfg["token"] or cfg.get("status") != "approved":
+    async def _run(self, bot_id: int, drop_pending: bool) -> None:
+        cfg = db.get_bot(bot_id)
+        if not cfg or not cfg["token"] or cfg.get("owner_status") != "approved":
             return
+        user_id = cfg["user_id"]
+        tag = f"@{cfg['bot_username']}" if cfg.get("bot_username") else f"bot {bot_id}"
 
         bot = Bot(cfg["token"])
         initialized = False
         offset = None
         backoff = 1
-        log.info("Worker started: user %s (@%s)", user_id, cfg.get("bot_username"))
+        log.info("Worker started: %s (bot %s, user %s)", tag, bot_id, user_id)
 
         try:
             while True:
@@ -185,33 +203,34 @@ class WorkerManager:
                     backoff = 1
                     for upd in updates:
                         offset = upd.update_id + 1
-                        await self._handle(bot, user_id, upd)
+                        await self._handle(bot, bot_id, upd)
 
                 except asyncio.CancelledError:
                     raise
                 except InvalidToken:
                     await self._disable(
+                        bot_id,
                         user_id,
-                        "⚠️ Your bot token no longer works (was it revoked?). "
-                        "Send a new token and press Start again.",
+                        f"⚠️ The token of {tag} no longer works (was it revoked?). "
+                        "Remove that bot and add it again with a new token.",
                     )
                     return
                 except Conflict:
                     await self._notice(
                         user_id,
-                        "conflict",
-                        "⚠️ Your bot is also being polled somewhere else (another server or script). "
+                        f"{bot_id}:conflict",
+                        f"⚠️ {tag} is also being polled somewhere else (another server or script). "
                         "Stop it there so this one can work.",
                     )
                     await asyncio.sleep(30)
                 except RetryAfter as e:
                     await asyncio.sleep(retry_secs(e))
                 except TelegramError as e:
-                    log.warning("User %s telegram error: %s", user_id, e)
+                    log.warning("%s telegram error: %s", tag, e)
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 60)
                 except Exception:
-                    log.exception("User %s worker unexpected error", user_id)
+                    log.exception("%s worker unexpected error", tag)
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 60)
         finally:
@@ -219,7 +238,7 @@ class WorkerManager:
                 await bot.shutdown()
             except Exception:
                 pass
-            log.info("Worker stopped: user %s", user_id)
+            log.info("Worker stopped: %s", tag)
 
     async def _post(self, bot: Bot, dest_id: int, msg, markup: InlineKeyboardMarkup) -> int:
         """Posts the message to the destination according to its type (keeping formatting).
@@ -274,17 +293,19 @@ class WorkerManager:
         label = (cfg["button_text"] or default_button_text())[:64]
         return InlineKeyboardMarkup([[make_button(label, link, cfg.get("button_style"))]])
 
-    async def _send_to_dest(self, bot: Bot, user_id: int, cfg: dict, msg, dest: dict, markup) -> None:
+    async def _send_to_dest(self, bot: Bot, bot_id: int, cfg: dict, msg, dest: dict, markup) -> None:
+        user_id = cfg["user_id"]
+        tag = f"@{cfg['bot_username']}" if cfg.get("bot_username") else f"bot {bot_id}"
         dest_id = dest["id"]
         name = dest.get("title") or dest_id
         for _ in range(SEND_ATTEMPTS):
             try:
                 new_id = await self._post(bot, dest_id, msg, markup)
                 db.add_post(
-                    user_id, msg.chat_id, msg.message_id, dest_id, new_id,
+                    bot_id, msg.chat_id, msg.message_id, dest_id, new_id,
                     (msg.caption or msg.text or ""),
                 )
-                log.info("User %s: posted %s -> %s", user_id, build_link(msg.chat, msg.message_id), dest_id)
+                log.info("%s: posted %s -> %s", tag, build_link(msg.chat, msg.message_id), dest_id)
                 return
             except RetryAfter as e:
                 await asyncio.sleep(retry_secs(e))
@@ -292,22 +313,22 @@ class WorkerManager:
                 if is_dest_problem(e):
                     await self._notice(
                         user_id,
-                        f"dest{dest_id}",
-                        f"⚠️ I could not post to your destination channel {name}: "
+                        f"{bot_id}:dest{dest_id}",
+                        f"⚠️ {tag} could not post to your destination channel {name}: "
                         f"{e.message}\n\nMake sure your bot is an admin of that channel "
                         "(with the Post Messages permission) and that the channel ID is correct. "
                         "Tap 'Check Setup' in the manager bot for details.",
                     )
                 else:
-                    log.info("User %s: message skipped (%s)", user_id, e)
+                    log.info("%s: message skipped (%s)", tag, e)
                 return
             except TelegramError as e:
-                log.warning("User %s post error: %s", user_id, e)
+                log.warning("%s post error: %s", tag, e)
                 return
 
-    async def _sync_edit(self, bot: Bot, user_id: int, cfg: dict, msg) -> None:
+    async def _sync_edit(self, bot: Bot, bot_id: int, cfg: dict, msg) -> None:
         """The source post was edited: apply the same edit to its copies."""
-        rows = db.posts_for_source(user_id, msg.chat_id, msg.message_id)
+        rows = db.posts_for_source(bot_id, msg.chat_id, msg.message_id)
         if not rows:
             return
         markup = self._markup(cfg, msg)
@@ -330,33 +351,33 @@ class WorkerManager:
                             caption_entities=msg.caption_entities,
                             reply_markup=markup,
                         )
-                    log.info("User %s: edit synced to %s", user_id, r["dest_chat"])
+                    log.info("bot %s: edit synced to %s", bot_id, r["dest_chat"])
                     break
                 except RetryAfter as e:
                     await asyncio.sleep(retry_secs(e))
                 except BadRequest as e:
                     if "not modified" not in (e.message or "").lower():
-                        log.info("User %s: edit not applied (%s)", user_id, e)
+                        log.info("bot %s: edit not applied (%s)", bot_id, e)
                     break
                 except TelegramError as e:
-                    log.warning("User %s edit error: %s", user_id, e)
+                    log.warning("bot %s edit error: %s", bot_id, e)
                     break
 
-    async def _handle(self, bot: Bot, user_id: int, upd: Update) -> None:
+    async def _handle(self, bot: Bot, bot_id: int, upd: Update) -> None:
         is_edit = upd.edited_channel_post is not None
         msg = upd.edited_channel_post or upd.channel_post
         if msg is None:
             return
 
-        cfg = db.get_user(user_id)
-        if not cfg or not cfg["enabled"] or cfg.get("status") != "approved":
+        cfg = db.get_bot(bot_id)
+        if not cfg or not cfg["enabled"] or cfg.get("owner_status") != "approved":
             return
         if msg.chat_id not in {s["id"] for s in cfg["sources"]} or not cfg["dests"]:
             return
 
         if is_edit:
             if cfg["edit_sync"]:
-                await self._sync_edit(bot, user_id, cfg, msg)
+                await self._sync_edit(bot, bot_id, cfg, msg)
             return
 
         if not matches(cfg, msg):
@@ -366,9 +387,9 @@ class WorkerManager:
         # All destinations at the same time (each channel has its own flood limit).
         # Posts are still handled one after another, in the order they arrived.
         results = await asyncio.gather(
-            *(self._send_to_dest(bot, user_id, cfg, msg, d, markup) for d in cfg["dests"]),
+            *(self._send_to_dest(bot, bot_id, cfg, msg, d, markup) for d in cfg["dests"]),
             return_exceptions=True,
         )
         for r in results:
             if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError):
-                log.warning("User %s: posting failed: %r", user_id, r)
+                log.warning("bot %s: posting failed: %r", bot_id, r)

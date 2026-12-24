@@ -2,14 +2,15 @@
 Admin panel: see every user, check their settings, mute or ban them.
 
 How to become an admin:
-  - list your Telegram user ID in the ADMIN_IDS env variable (recommended), or
+  - set your Telegram user ID in the OWNER_ID env variable (recommended; several IDs can be
+    separated by commas), or
   - send /admin to the manager bot and paste the manager bot's token
     (only the owner knows it).
 
 Admin commands:
   /panel          open the admin panel (/admin works too, it is just not in the command menu)
-  /user <id>    open one user directly by Telegram ID
-  /stats        user counts and running bots
+  /user <id>      open one user directly by Telegram ID
+  /stats          user counts and running bots
 """
 
 import hmac
@@ -26,6 +27,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 import db
+from fmt import chan_block
 
 log = logging.getLogger("admin")
 
@@ -69,7 +71,9 @@ ADMIN_COMMANDS = [
 
 def _env_admins() -> Set[int]:
     out = set()
-    for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(","):
+    # OWNER_ID is the setting; ADMIN_IDS (older name) still works
+    raw = os.getenv("OWNER_ID", "").strip() or os.getenv("ADMIN_IDS", "")
+    for x in raw.replace(" ", "").split(","):
         if x.isdigit():
             out.add(int(x))
     return out
@@ -101,9 +105,13 @@ def _label(u: Dict, with_icon: bool) -> str:
     return s[:40]
 
 
-def _running(context: ContextTypes.DEFAULT_TYPE, uid: int) -> bool:
-    w = context.application.bot_data.get("workers")
-    return bool(w and w.is_running(uid))
+def _workers(context: ContextTypes.DEFAULT_TYPE):
+    return context.application.bot_data.get("workers")
+
+
+def _is_running(context: ContextTypes.DEFAULT_TYPE, bot_id: int) -> bool:
+    w = _workers(context)
+    return bool(w and w.is_running(bot_id))
 
 
 # --------------------------------------------------------------- render --- #
@@ -155,42 +163,64 @@ def render_user(context: ContextTypes.DEFAULT_TYPE, uid: int):
         return "User not found.", Markup([[Btn("« Admin Panel", callback_data="adm:home")]])
 
     status = u["status"]
-    running = _running(context, uid)
-    button = html.escape(u.get("button_text") or "Click to Watch")
-    style = STYLE_NAMES.get(u.get("button_style"), "Default")
-    keywords = html.escape(u.get("keywords") or "none (every post is copied)")
+    bots = db.bots_of(uid)
+    running = sum(1 for b in bots if _is_running(context, b["bot_id"]))
     username = f"@{html.escape(u['tg_username'])}" if u.get("tg_username") else "no username"
-    def chans(items) -> str:
-        if not items:
-            return "not set"
-        return ", ".join(
-            f"{html.escape(c.get('title') or '')} (<code>{c['id']}</code>)".strip() for c in items
-        )
 
     lines = [
         f"👤 {_link(u)}",
         f"🆔 <code>{u['user_id']}</code>",
         f"🔗 {username}",
         f"📌 Status: {TITLES.get(status, status)}",
-        "",
-        "<b>Settings</b>",
-        f"🤖 Bot: {'@' + html.escape(u['bot_username']) if u.get('bot_username') else 'not set'}",
-        f"📥 Sources ({len(u['sources'])}): {chans(u['sources'])}",
-        f"📤 Destinations ({len(u['dests'])}): {chans(u['dests'])}",
-        f"🔘 Button: {button} ({style})",
-        f"🔎 Keywords: {keywords}",
-        f"🔄 Edit Sync: {'ON' if u['edit_sync'] else 'OFF'}",
-        f"📰 Only Posts: {'ON' if u['only_posts'] else 'OFF'}",
-        f"▶️ Running: {'yes' if running else 'no'}",
+        f"🤖 Bots: {len(bots)} ({running} running)",
         f"🕒 Joined: {u.get('created_at') or '?'} UTC",
     ]
+    if bots:
+        lines.append("\nTap a bot to see its settings:")
     rows = [[Btn(label, callback_data=f"adm:s:{uid}:{new}") for label, new in ACTIONS[status]]]
+    for b in bots:
+        icon = "🟢" if _is_running(context, b["bot_id"]) else "🔴"
+        name = f"@{b['bot_username']}" if b.get("bot_username") else f"bot {b['bot_id']}"
+        rows.append([Btn(f"{icon} {name}", callback_data=f"adm:b:{b['bot_id']}")])
     if running:
-        rows.append([Btn("⏹ Stop their bot", callback_data=f"adm:x:{uid}")])
+        rows.append([Btn("⏹ Stop all their bots", callback_data=f"adm:xa:{uid}")])
     rows.append(
         [
             Btn("🔄 Refresh", callback_data=f"adm:u:{uid}"),
             Btn(f"« {TITLES[status]}", callback_data=f"adm:l:{status}:0"),
+            Btn("« Panel", callback_data="adm:home"),
+        ]
+    )
+    return "\n".join(lines), Markup(rows)
+
+
+def render_bot(context: ContextTypes.DEFAULT_TYPE, bot_id: int):
+    b = db.get_bot(bot_id)
+    if not b:
+        return "Bot not found.", Markup([[Btn("« Admin Panel", callback_data="adm:home")]])
+
+    running = _is_running(context, bot_id)
+    owner = {"user_id": b["user_id"], "tg_name": b.get("owner_name")}
+    style = STYLE_NAMES.get(b.get("button_style"), "Default")
+    lines = [
+        f"🤖 {'@' + html.escape(b['bot_username']) if b.get('bot_username') else 'Bot ' + str(bot_id)}",
+        f"👤 Owner: {_link(owner)} (<code>{b['user_id']}</code>)",
+        f"▶️ Running: {'yes' if running else 'no'}",
+        "",
+        f"📥 Sources ({len(b['sources'])}):{chan_block(b['sources'])}",
+        f"📤 Destinations ({len(b['dests'])}):{chan_block(b['dests'])}",
+        f"🔘 Button: {html.escape(b.get('button_text') or 'Click to Watch')} ({style})",
+        f"🔎 Keywords: {html.escape(b.get('keywords') or 'none (every post is copied)')}",
+        f"🔄 Edit Sync: {'ON' if b['edit_sync'] else 'OFF'}",
+        f"📰 Only Posts: {'ON' if b['only_posts'] else 'OFF'}",
+    ]
+    rows = []
+    if running:
+        rows.append([Btn("⏹ Stop this bot", callback_data=f"adm:x:{bot_id}")])
+    rows.append(
+        [
+            Btn("🔄 Refresh", callback_data=f"adm:b:{bot_id}"),
+            Btn("« User", callback_data=f"adm:u:{b['user_id']}"),
             Btn("« Panel", callback_data="adm:home"),
         ]
     )
@@ -216,14 +246,12 @@ async def apply_status(context: ContextTypes.DEFAULT_TYPE, uid: int, new: str) -
         return
     db.set_status(uid, new)
 
-    workers = context.application.bot_data.get("workers")
+    workers = _workers(context)
     if workers:
         if new != "approved":
-            await workers.stop(uid)  # muted or banned: their bot stops
+            await workers.stop_user(uid)  # muted or banned: all their bots stop
         else:
-            cfg = db.get_user(uid)
-            if cfg and cfg["enabled"] and cfg["token"] and cfg["sources"] and cfg["dests"]:
-                await workers.start(uid)  # unmuted or unbanned: their bot resumes
+            await workers.start_user(uid)  # unmuted or unbanned: their bots resume
 
     # Muting and unmuting are silent; banning and unbanning notify the user
     text: Optional[str] = None
@@ -355,14 +383,37 @@ async def on_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await q.answer("Done ✅")
             await _edit(q, *render_user(context, uid))
 
-        elif action == "x":  # adm:x:<uid>  stop the user's bot
-            uid = int(parts[2])
-            workers = context.application.bot_data.get("workers")
+        elif action == "b":  # adm:b:<bot_id>  one bot with all its settings
+            await q.answer()
+            await _edit(q, *render_bot(context, int(parts[2])))
+
+        elif action == "x":  # adm:x:<bot_id>  stop one bot
+            bot_id = int(parts[2])
+            b = db.get_bot(bot_id)
+            if not b:
+                await q.answer()
+                return
+            workers = _workers(context)
             if workers:
-                await workers.stop(uid)
-            db.update(uid, enabled=0)
+                await workers.stop(bot_id)
+            db.update_bot(bot_id, enabled=0)
+            who = f"@{b['bot_username']}" if b.get("bot_username") else "one of your bots"
             try:
-                await context.bot.send_message(uid, "⏹ Your bot was stopped by the admin.")
+                await context.bot.send_message(b["user_id"], f"⏹ {who} was stopped by the admin.")
+            except TelegramError:
+                pass
+            await q.answer("Stopped ✅")
+            await _edit(q, *render_bot(context, bot_id))
+
+        elif action == "xa":  # adm:xa:<uid>  stop all bots of a user
+            uid = int(parts[2])
+            workers = _workers(context)
+            for b in db.bots_of(uid):
+                if workers:
+                    await workers.stop(b["bot_id"])
+                db.update_bot(b["bot_id"], enabled=0)
+            try:
+                await context.bot.send_message(uid, "⏹ Your bots were stopped by the admin.")
             except TelegramError:
                 pass
             await q.answer("Stopped ✅")

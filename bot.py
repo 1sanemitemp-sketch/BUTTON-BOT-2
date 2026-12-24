@@ -1,14 +1,15 @@
 """
-Telegram Auto-Post Manager Bot (multi-user)
+Telegram Auto-Post Manager Bot (multi-user, several bots per user)
 
 Anyone who starts this bot can:
-  - give their own bot token,
-  - set a source and a destination channel,
-  - press Start.
-After that, this server runs their bot and posts automatically on their behalf.
+  - add up to MAX_BOTS bots of their own (each with its own token),
+  - for every bot: set source and destination channels (up to 5 each), button, keywords, ...,
+  - press Start on a bot.
+After that, this server runs those bots and posts automatically on the user's behalf.
 Everyone can use it right away; admins can see, mute and ban users (see admin.py).
 """
 
+import html
 import logging
 import os
 import re
@@ -27,6 +28,7 @@ from telegram import (  # noqa: E402
     MessageOriginChannel,
     Update,
 )
+from telegram.constants import ParseMode  # noqa: E402
 from telegram.error import BadRequest, InvalidToken, TelegramError  # noqa: E402
 from telegram.ext import (  # noqa: E402
     Application,
@@ -39,6 +41,7 @@ from telegram.ext import (  # noqa: E402
 
 import admin  # noqa: E402
 import db  # noqa: E402
+from fmt import chan_block, chan_line  # noqa: E402
 from worker import WorkerManager, default_button_text, parse_keywords  # noqa: E402
 
 logging.basicConfig(
@@ -49,15 +52,17 @@ log = logging.getLogger("manager")
 
 MANAGER_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TOKEN_RE = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{30,}$")
+HTML = ParseMode.HTML
 
 NO_KEYWORDS = "none (every post is copied)"
 
 HELP_TEXT = (
     "❓ How to set up\n\n"
-    "1. Open @BotFather, send /newbot to create your own bot and copy its token.\n"
-    "2. Tap '🔑 Bot Token' here and send that token.\n"
-    "3. Add your bot as an admin to every source and destination channel "
-    "(destinations need the 'Post Messages' permission).\n"
+    "1. Open @BotFather, send /newbot to create a bot and copy its token.\n"
+    "2. Here, tap '➕ Add Bot' and send that token. You can add more bots the same way, "
+    "each with a different token, and set each one up separately.\n"
+    "3. Tap a bot to open its settings. Add that bot as an admin to every source and "
+    "destination channel (destinations need the 'Post Messages' permission).\n"
     "4. Tap '📥 Source Channels' and forward a post from each source channel one by one, "
     "or send up to 5 channel IDs (-100...) or @usernames separated by commas. "
     "Do the same for '📤 Dest Channels' (up to 5).\n"
@@ -65,7 +70,7 @@ HELP_TEXT = (
     "How it works: when a new post appears in a source channel, the bot posts it to ALL "
     "destination channels with a button that links to the original post "
     "(caption formatting such as bold and quotes is preserved).\n\n"
-    "Settings:\n"
+    "Settings of every bot:\n"
     "• 🔘 Button Text: use any text instead of 'Click to Watch'.\n"
     "• 🎨 Button Color: Default / Green / Blue / Red (the same for every post).\n"
     "• 🔎 Keywords: only posts whose caption contains one of these words are copied "
@@ -82,45 +87,26 @@ HELP_TEXT = (
 )
 
 TOKEN_PROMPT = (
-    "🔑 Send your bot's token here.\n\n"
+    "🔑 Send the token of your bot here.\n\n"
     "It is stored encrypted and I will delete your message right away. "
     "You can revoke the token later with /revoke in BotFather.\n\n"
     "Send /cancel to go back."
 )
-SOURCE_PROMPT = (
-    "📥 Source channels (up to 5): where you forward your files and info posts.\n\n"
+CHANNEL_PROMPT = (
+    "{icon} <b>{title}</b> (up to 5)\n{purpose}\n\n"
     "• Forward a post from a channel here (repeat for each channel), or\n"
     "• send up to 5 channel IDs (-100...) or @usernames separated by commas, e.g.\n"
-    "-1001111111111, -1002222222222\n\n"
-    "Current: {current}\n\n"
-    "Sending a list replaces the current channels. Send '-' to remove all.\n"
-    "Send /cancel to go back."
-)
-DEST_PROMPT = (
-    "📤 Destination channels (up to 5): where the posts with the button are sent.\n\n"
-    "• Forward a post from a channel here (repeat for each channel), or\n"
-    "• send up to 5 channel IDs (-100...) or @usernames separated by commas, e.g.\n"
-    "-1001111111111, -1002222222222\n\n"
-    "Current: {current}\n\n"
-    "Sending a list replaces the current channels. Send '-' to remove all.\n"
+    "<code>-1001111111111, -1002222222222</code>\n\n"
+    "Current:{current}\n\n"
+    "Sending a list replaces the current channels. Send - to remove all.\n"
     "Send /cancel to go back."
 )
 
-PROMPTS = {
-    "set_token": "token",
-    "set_source": "source",
-    "set_dest": "dest",
-    "set_btn": "btn",
-    "set_kw": "kw",
-}
+# menu button -> what the next message from the user means
+PROMPTS = {"src": "source", "dst": "dest", "btn": "btn", "kw": "kw"}
 
 STYLE_LABELS = {None: "Default", "success": "🟢 Green", "primary": "🔵 Blue", "danger": "🔴 Red"}
-COLOR_CHOICES = {
-    "color_default": None,
-    "color_green": "success",
-    "color_blue": "primary",
-    "color_red": "danger",
-}
+COLOR_CHOICES = {"default": None, "green": "success", "blue": "primary", "red": "danger"}
 
 KW_PROMPT = (
     "🔎 Keywords: the bot only picks posts whose caption contains one of these words.\n\n"
@@ -128,75 +114,15 @@ KW_PROMPT = (
     "Blaze Ash, Toon World\n\n"
     "Capital and small letters are ignored.\n"
     "Current: {current}\n\n"
-    "Send '-' to remove all keywords. With no keywords, EVERY message "
+    "Send - to remove all keywords. With no keywords, EVERY message "
     "(files included) is copied to the destination.\n\n"
     "Send /cancel to go back."
 )
 
 
 # --------------------------------------------------------------------------- #
-# Menu
+# Screens
 # --------------------------------------------------------------------------- #
-
-
-def _chans(items) -> str:
-    if not items:
-        return "❌ not set"
-    return "✅ " + ", ".join((c.get("title") or str(c["id"])) for c in items)
-
-
-def _plain_chans(items) -> str:
-    return ", ".join((c.get("title") or str(c["id"])) for c in items) or "none"
-
-
-def render_menu(uid: int, running: bool):
-    cfg = db.get_user(uid)
-    bot_line = f"✅ @{cfg['bot_username']}" if cfg["token"] else "❌ not set"
-    mx = db.MAX_CHANNELS
-    text = (
-        "⚙️ Settings\n\n"
-        f"🔑 Bot: {bot_line}\n"
-        f"📥 Sources ({len(cfg['sources'])}/{mx}): {_chans(cfg['sources'])}\n"
-        f"📤 Destinations ({len(cfg['dests'])}/{mx}): {_chans(cfg['dests'])}\n"
-        f"🔘 Button: {cfg['button_text'] or default_button_text()} "
-        f"({STYLE_LABELS.get(cfg['button_style'], 'Default')})\n"
-        f"🔎 Keywords: {cfg['keywords'] or NO_KEYWORDS}\n"
-        f"🔄 Edit Sync: {'ON' if cfg['edit_sync'] else 'OFF'}\n"
-        f"📰 Only Posts: {'ON' if cfg['only_posts'] else 'OFF'}\n\n"
-        f"Status: {'🟢 Running' if running else '🔴 Stopped'}"
-    )
-    sync_on, only_on = cfg["edit_sync"], cfg["only_posts"]
-    rows = [
-        [InlineKeyboardButton("🔑 Bot Token", callback_data="set_token")],
-        [
-            InlineKeyboardButton("📥 Source Channels", callback_data="set_source"),
-            InlineKeyboardButton("📤 Dest Channels", callback_data="set_dest"),
-        ],
-        [
-            InlineKeyboardButton("🔘 Button Text", callback_data="set_btn"),
-            InlineKeyboardButton("🎨 Button Color", callback_data="color"),
-        ],
-        [
-            InlineKeyboardButton("🔎 Keywords", callback_data="set_kw"),
-            InlineKeyboardButton("🔍 Check Setup", callback_data="check"),
-        ],
-        [
-            styled(f"🔄 Edit Sync: {'ON' if sync_on else 'OFF'}", "toggle_sync", "success" if sync_on else None),
-            styled(f"📰 Only Posts: {'ON' if only_on else 'OFF'}", "toggle_only", "success" if only_on else None),
-        ],
-        [
-            InlineKeyboardButton(
-                "⏹ Stop" if running else "▶️ Start", callback_data="toggle"
-            )
-        ],
-        [
-            InlineKeyboardButton("❓ Help", callback_data="help"),
-            InlineKeyboardButton("🗑 Remove", callback_data="remove"),
-        ],
-    ]
-    if admin.is_admin(uid):
-        rows.append([InlineKeyboardButton("🛡 Admin Panel", callback_data="adm:home")])
-    return text, InlineKeyboardMarkup(rows)
 
 
 def styled(text: str, data: str, style=None) -> InlineKeyboardButton:
@@ -209,23 +135,112 @@ def styled(text: str, data: str, style=None) -> InlineKeyboardButton:
     return InlineKeyboardButton(text, callback_data=data)
 
 
-def back_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("« Menu", callback_data="menu")]])
-
-
 def _workers(context: ContextTypes.DEFAULT_TYPE) -> WorkerManager:
     return context.application.bot_data["workers"]
 
 
-async def send_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, uid: int) -> None:
-    text, markup = render_menu(uid, _workers(context).is_running(uid))
-    await context.bot.send_message(chat_id, text, reply_markup=markup)
+def _bot_name(b: dict) -> str:
+    return f"@{b['bot_username']}" if b.get("bot_username") else f"Bot {b['bot_id']}"
 
 
-async def edit_menu(query, context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
-    text, markup = render_menu(uid, _workers(context).is_running(uid))
+def render_home(uid: int, workers: WorkerManager):
+    bots = db.bots_of(uid)
+    mx = db.MAX_BOTS
+    if bots:
+        text = (
+            f"🤖 <b>Your bots</b> ({len(bots)}/{mx})\n\n"
+            "Tap a bot to open its settings. 🟢 running, 🔴 stopped."
+        )
+    else:
+        text = "🤖 You have no bots yet.\n\nTap ➕ Add Bot to connect your first bot."
+    rows = [
+        [
+            InlineKeyboardButton(
+                f"{'🟢' if workers.is_running(b['bot_id']) else '🔴'} {_bot_name(b)}",
+                callback_data=f"b:{b['bot_id']}:open",
+            )
+        ]
+        for b in bots
+    ]
+    if len(bots) < mx:
+        rows.append([InlineKeyboardButton("➕ Add Bot", callback_data="add")])
+    rows.append([InlineKeyboardButton("❓ Help", callback_data="help")])
+    if admin.is_admin(uid):
+        rows.append([InlineKeyboardButton("🛡 Admin Panel", callback_data="adm:home")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def render_bot_menu(bot_id: int, running: bool):
+    cfg = db.get_bot(bot_id)
+    mx = db.MAX_CHANNELS
+    sync_on, only_on = cfg["edit_sync"], cfg["only_posts"]
+    text = (
+        f"⚙️ <b>{html.escape(_bot_name(cfg))}</b> settings\n\n"
+        f"📥 <b>Sources</b> ({len(cfg['sources'])}/{mx}):{chan_block(cfg['sources'])}\n\n"
+        f"📤 <b>Destinations</b> ({len(cfg['dests'])}/{mx}):{chan_block(cfg['dests'])}\n\n"
+        f"🔘 Button: {html.escape(cfg['button_text'] or default_button_text())} "
+        f"({STYLE_LABELS.get(cfg['button_style'], 'Default')})\n"
+        f"🔎 Keywords: {html.escape(cfg['keywords'] or NO_KEYWORDS)}\n"
+        f"🔄 Edit Sync: {'ON' if sync_on else 'OFF'}\n"
+        f"📰 Only Posts: {'ON' if only_on else 'OFF'}\n\n"
+        f"Status: {'🟢 Running' if running else '🔴 Stopped'}"
+    )
+    p = f"b:{bot_id}:"
+    rows = [
+        [
+            InlineKeyboardButton("📥 Source Channels", callback_data=p + "src"),
+            InlineKeyboardButton("📤 Dest Channels", callback_data=p + "dst"),
+        ],
+        [
+            InlineKeyboardButton("🔘 Button Text", callback_data=p + "btn"),
+            InlineKeyboardButton("🎨 Button Color", callback_data=p + "color"),
+        ],
+        [
+            InlineKeyboardButton("🔎 Keywords", callback_data=p + "kw"),
+            InlineKeyboardButton("🔍 Check Setup", callback_data=p + "check"),
+        ],
+        [
+            styled(f"🔄 Edit Sync: {'ON' if sync_on else 'OFF'}", p + "sync", "success" if sync_on else None),
+            styled(f"📰 Only Posts: {'ON' if only_on else 'OFF'}", p + "only", "success" if only_on else None),
+        ],
+        [InlineKeyboardButton("⏹ Stop" if running else "▶️ Start", callback_data=p + "run")],
+        [
+            InlineKeyboardButton("❓ Help", callback_data="help"),
+            InlineKeyboardButton("🗑 Remove Bot", callback_data=p + "rm"),
+        ],
+        [InlineKeyboardButton("« My Bots", callback_data="home")],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def back_markup(bot_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    if bot_id:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("« Settings", callback_data=f"b:{bot_id}:open")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("« My Bots", callback_data="home")]])
+
+
+async def send_home(context: ContextTypes.DEFAULT_TYPE, chat_id: int, uid: int) -> None:
+    text, markup = render_home(uid, _workers(context))
+    await context.bot.send_message(chat_id, text, reply_markup=markup, parse_mode=HTML)
+
+
+async def edit_home(query, context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
+    text, markup = render_home(uid, _workers(context))
     try:
-        await query.edit_message_text(text, reply_markup=markup)
+        await query.edit_message_text(text, reply_markup=markup, parse_mode=HTML)
+    except BadRequest:
+        pass  # message not modified
+
+
+async def send_bot_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, bot_id: int) -> None:
+    text, markup = render_bot_menu(bot_id, _workers(context).is_running(bot_id))
+    await context.bot.send_message(chat_id, text, reply_markup=markup, parse_mode=HTML)
+
+
+async def edit_bot_menu(query, context: ContextTypes.DEFAULT_TYPE, bot_id: int) -> None:
+    text, markup = render_bot_menu(bot_id, _workers(context).is_running(bot_id))
+    try:
+        await query.edit_message_text(text, reply_markup=markup, parse_mode=HTML)
     except BadRequest:
         pass  # message not modified
 
@@ -248,15 +263,17 @@ async def check_channel(bot: Bot, bot_id: int, cid: int, need_post: bool) -> Tup
 
 
 async def check_setup(cfg: dict) -> Tuple[bool, str]:
+    """Checks the bot and all its channels. Returns (all ok, report in HTML)."""
     if not cfg["token"]:
-        return False, "❌ Set your '🔑 Bot Token' first."
+        return False, "❌ This bot has no working token. Remove it and add it again."
 
     lines = []
     ok = True
+    changed = False
     try:
         async with Bot(cfg["token"]) as bot:
             me = await bot.get_me()
-            lines.append(f"✅ Bot: @{me.username}")
+            lines.append(f"✅ Bot: @{html.escape(me.username)}")
             for label, items, need_post in (
                 ("Source", cfg["sources"], False),
                 ("Destination", cfg["dests"], True),
@@ -266,17 +283,26 @@ async def check_setup(cfg: dict) -> Tuple[bool, str]:
                     ok = False
                     continue
                 for c in items:
+                    try:  # learn the channel name, so it can be shown in the settings
+                        chat = await bot.get_chat(c["id"])
+                        if chat.title and chat.title != c.get("title"):
+                            c["title"] = chat.title
+                            changed = True
+                    except TelegramError:
+                        pass
                     good, msg = await check_channel(bot, me.id, c["id"], need_post)
-                    name = c.get("title") or c["id"]
                     lines.append(
-                        f"{'✅' if good else '❌'} {label} {name}: {msg if not good else 'bot is an admin'}"
+                        f"{'✅' if good else '❌'} {label} {chan_line(c)}: "
+                        f"{html.escape(msg) if not good else 'bot is an admin'}"
                     )
                     ok = ok and good
     except InvalidToken:
-        return False, "❌ The bot token does not work. Please send a new token."
+        return False, "❌ The bot token does not work. Remove this bot and add it again with a new token."
     except TelegramError as e:
-        return False, f"❌ Telegram error: {e.message}"
+        return False, f"❌ Telegram error: {html.escape(e.message)}"
 
+    if changed:
+        db.update_bot(cfg["bot_id"], sources=cfg["sources"], dests=cfg["dests"])
     src_ids = {c["id"] for c in cfg["sources"]}
     if src_ids & {c["id"] for c in cfg["dests"]}:
         lines.append("❌ A channel cannot be both a source and a destination")
@@ -302,18 +328,30 @@ async def parse_channels(msg, cfg: dict):
 
     items, seen = [], set()
     bot = None
+
+    async def get_bot_client():
+        nonlocal bot
+        if bot is None and cfg.get("token"):
+            bot = Bot(cfg["token"])
+            await bot.initialize()
+        return bot
+
     try:
         for t in tokens:
             if re.fullmatch(r"-100\d{5,}", t):
                 cid, title = int(t), None
+                client = await get_bot_client()
+                if client is not None:  # learn the channel name (works when the bot is in the channel)
+                    try:
+                        title = (await client.get_chat(cid)).title
+                    except TelegramError:
+                        pass
             elif re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}", t):
-                if not cfg["token"]:
-                    return None, [], "To look up an @username, set your Bot Token first, or forward a post from the channel."
-                if bot is None:
-                    bot = Bot(cfg["token"])
-                    await bot.initialize()
+                client = await get_bot_client()
+                if client is None:
+                    return None, [], "To look up an @username, forward a post from the channel instead."
                 try:
-                    chat = await bot.get_chat("@" + t.lstrip("@"))
+                    chat = await client.get_chat("@" + t.lstrip("@"))
                 except TelegramError:
                     return None, [], f"I could not find a channel with the username {t}."
                 if chat.type != "channel":
@@ -370,11 +408,10 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
     context.user_data.pop("awaiting", None)
     if not await gate(update, context):
         return
-    await send_menu(context, update.effective_chat.id, user.id)
+    await send_home(context, update.effective_chat.id, update.effective_user.id)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -387,7 +424,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     context.user_data.pop("awaiting", None)
     if not await gate(update, context):
         return
-    await send_menu(context, update.effective_chat.id, update.effective_user.id)
+    await send_home(context, update.effective_chat.id, update.effective_user.id)
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -397,8 +434,14 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"Users: {db.count_users()} "
         f"(active {c['approved']}, muted {c['muted']}, banned {c['banned']})\n"
-        f"Running bots: {_workers(context).running_count()}"
+        f"Bots: {db.count_bots()} (running {_workers(context).running_count()})"
     )
+
+
+def _own_bot(uid: int, bot_id: int) -> Optional[dict]:
+    """The bot, but only if it belongs to this user."""
+    cfg = db.get_bot(bot_id)
+    return cfg if cfg and cfg["user_id"] == uid else None
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -410,44 +453,82 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     data = q.data
     workers = _workers(context)
 
-    if data == "menu":
+    # ---------------- screens that are not about one bot ----------------
+    if data == "home":
         context.user_data.pop("awaiting", None)
-        await edit_menu(q, context, uid)
+        await edit_home(q, context, uid)
+        return
 
-    elif data in PROMPTS:
-        context.user_data["awaiting"] = PROMPTS[data]
-        if data == "set_token":
-            text = TOKEN_PROMPT
-        elif data == "set_source":
-            text = SOURCE_PROMPT.format(current=_plain_chans(db.get_user(uid)["sources"]))
-        elif data == "set_dest":
-            text = DEST_PROMPT.format(current=_plain_chans(db.get_user(uid)["dests"]))
-        elif data == "set_kw":
-            cfg = db.get_user(uid)
+    if data == "help":
+        await q.edit_message_text(HELP_TEXT, reply_markup=back_markup())
+        return
+
+    if data == "add":
+        if db.count_bots(uid) >= db.MAX_BOTS:
+            await q.message.reply_text(f"⚠️ You can add at most {db.MAX_BOTS} bots.")
+            return
+        context.user_data["awaiting"] = "token"
+        context.user_data.pop("bot_id", None)
+        await q.edit_message_text(TOKEN_PROMPT, reply_markup=back_markup())
+        return
+
+    # ---------------- b:<bot_id>:<action> ----------------
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "b" or not parts[1].isdigit():
+        return
+    bot_id, action = int(parts[1]), parts[2]
+    cfg = _own_bot(uid, bot_id)
+    if not cfg:
+        await edit_home(q, context, uid)  # removed meanwhile
+        return
+
+    if action == "open":
+        context.user_data.pop("awaiting", None)
+        await edit_bot_menu(q, context, bot_id)
+
+    elif action in PROMPTS:
+        context.user_data["awaiting"] = PROMPTS[action]
+        context.user_data["bot_id"] = bot_id
+        parse = None
+        if action == "src":
+            text = CHANNEL_PROMPT.format(
+                icon="📥", title="Source channels",
+                purpose="Where you forward your files and info posts.",
+                current=chan_block(cfg["sources"], indent=""),
+            )
+            parse = HTML
+        elif action == "dst":
+            text = CHANNEL_PROMPT.format(
+                icon="📤", title="Destination channels",
+                purpose="Where the posts with the button are sent.",
+                current=chan_block(cfg["dests"], indent=""),
+            )
+            parse = HTML
+        elif action == "kw":
             text = KW_PROMPT.format(current=cfg["keywords"] or NO_KEYWORDS)
         else:
-            cfg = db.get_user(uid)
             text = (
                 f"🔘 What should the button say? (current: {cfg['button_text'] or default_button_text()})\n\n"
                 "Send the new text (max 40 characters).\n\nSend /cancel to go back."
             )
-        await q.edit_message_text(text, reply_markup=back_markup())
+        await q.edit_message_text(text, reply_markup=back_markup(bot_id), parse_mode=parse)
 
-    elif data == "color":
-        cur = db.get_user(uid)["button_style"]
+    elif action == "color":
+        cur = cfg["button_style"]
 
         def lab(name: str, style) -> str:
             return ("✅ " if cur == style else "") + name
 
+        p = f"b:{bot_id}:c_"
         markup = InlineKeyboardMarkup(
             [
-                [styled(lab("Default", None), "color_default")],
+                [styled(lab("Default", None), p + "default")],
                 [
-                    styled(lab("Green", "success"), "color_green", "success"),
-                    styled(lab("Blue", "primary"), "color_blue", "primary"),
-                    styled(lab("Red", "danger"), "color_red", "danger"),
+                    styled(lab("Green", "success"), p + "green", "success"),
+                    styled(lab("Blue", "primary"), p + "blue", "primary"),
+                    styled(lab("Red", "danger"), p + "red", "danger"),
                 ],
-                [InlineKeyboardButton("« Menu", callback_data="menu")],
+                [InlineKeyboardButton("« Settings", callback_data=f"b:{bot_id}:open")],
             ]
         )
         await q.edit_message_text(
@@ -456,27 +537,20 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             reply_markup=markup,
         )
 
-    elif data in COLOR_CHOICES:
-        db.update(uid, button_style=COLOR_CHOICES[data])
-        await edit_menu(q, context, uid)
+    elif action.startswith("c_") and action[2:] in COLOR_CHOICES:
+        db.update_bot(bot_id, button_style=COLOR_CHOICES[action[2:]])
+        await edit_bot_menu(q, context, bot_id)
 
-    elif data == "help":
-        await q.edit_message_text(HELP_TEXT, reply_markup=back_markup())
-
-    elif data == "check":
-        cfg = db.get_user(uid)
+    elif action == "check":
         _, report = await check_setup(cfg)
-        await q.message.reply_text("🔍 Setup check:\n\n" + report)
+        await q.message.reply_text("🔍 Setup check:\n\n" + report, parse_mode=HTML)
 
-    elif data == "toggle":
-        cfg = db.get_user(uid)
-        if workers.is_running(uid):
-            await workers.stop(uid)
-            db.update(uid, enabled=0)
+    elif action == "run":
+        if workers.is_running(bot_id):
+            await workers.stop(bot_id)
+            db.update_bot(bot_id, enabled=0)
         else:
             missing = []
-            if not cfg["token"]:
-                missing.append("Bot Token")
             if not cfg["sources"]:
                 missing.append("Source Channels")
             if not cfg["dests"]:
@@ -484,12 +558,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if missing:
                 await q.message.reply_text("⚠️ Please set these first: " + ", ".join(missing))
                 return
-            db.update(uid, enabled=1)
-            await workers.start(uid, drop_pending=True)
+            db.update_bot(bot_id, enabled=1)
+            await workers.start(bot_id, drop_pending=True)
             ok, report = await check_setup(cfg)
             if not ok:
                 await q.message.reply_text(
-                    "⚠️ Started, but something is not right:\n\n" + report
+                    "⚠️ Started, but something is not right:\n\n" + report, parse_mode=HTML
                 )
             if not cfg["keywords"]:
                 await q.message.reply_text(
@@ -497,35 +571,37 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     "(files included) will be copied to the destination. "
                     "To copy only info posts, add keywords under '🔎 Keywords'."
                 )
-        await edit_menu(q, context, uid)
+        await edit_bot_menu(q, context, bot_id)
 
-    elif data == "toggle_sync":
-        db.update(uid, edit_sync=0 if db.get_user(uid)["edit_sync"] else 1)
-        await edit_menu(q, context, uid)
+    elif action == "sync":
+        db.update_bot(bot_id, edit_sync=0 if cfg["edit_sync"] else 1)
+        await edit_bot_menu(q, context, bot_id)
 
-    elif data == "toggle_only":
-        db.update(uid, only_posts=0 if db.get_user(uid)["only_posts"] else 1)
-        await edit_menu(q, context, uid)
+    elif action == "only":
+        db.update_bot(bot_id, only_posts=0 if cfg["only_posts"] else 1)
+        await edit_bot_menu(q, context, bot_id)
 
-    elif data == "remove":
+    elif action == "rm":
         await q.edit_message_text(
-            "🗑 All your settings (including the token) will be deleted and your bot will stop. Are you sure?",
+            f"🗑 {_bot_name(cfg)} and all its settings (including the token) will be deleted "
+            "and the bot will stop. Are you sure?",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
-                        InlineKeyboardButton("Yes, delete", callback_data="remove_yes"),
-                        InlineKeyboardButton("No", callback_data="menu"),
+                        InlineKeyboardButton("Yes, delete", callback_data=f"b:{bot_id}:rmy"),
+                        InlineKeyboardButton("No", callback_data=f"b:{bot_id}:open"),
                     ]
                 ]
             ),
         )
 
-    elif data == "remove_yes":
-        await workers.stop(uid)
-        db.reset_config(uid)  # keeps the approval status, only clears the settings
+    elif action == "rmy":
+        await workers.stop(bot_id)
+        db.delete_bot(bot_id)
         context.user_data.pop("awaiting", None)
         await q.edit_message_text(
-            "✅ Deleted. One more thing you can do: send /revoke to BotFather to invalidate the old token.",
+            f"✅ {_bot_name(cfg)} was deleted. One more thing you can do: send /revoke to BotFather "
+            "to invalidate its old token.",
             reply_markup=back_markup(),
         )
 
@@ -542,13 +618,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     if not awaiting:
-        await send_menu(context, update.effective_chat.id, uid)
+        await send_home(context, update.effective_chat.id, uid)
         return
 
     workers = _workers(context)
-    cfg = db.get_user(uid)
+    chat_id = update.effective_chat.id
 
-    # ---- token ----
+    # ---- new bot: token ----
     if awaiting == "token":
         text = (msg.text or "").strip()
         try:
@@ -556,7 +632,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         except TelegramError:
             pass
 
-        chat_id = update.effective_chat.id
         if not TOKEN_RE.match(text):
             await context.bot.send_message(
                 chat_id, "❌ That does not look like a token. Paste the full token from BotFather. (/cancel)"
@@ -567,6 +642,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 chat_id, "❌ That is this manager bot's own token. Send the token of your own separate bot."
             )
             return
+        if db.count_bots(uid) >= db.MAX_BOTS:
+            context.user_data.pop("awaiting", None)
+            await context.bot.send_message(chat_id, f"⚠️ You can add at most {db.MAX_BOTS} bots.")
+            return
         try:
             async with Bot(text) as tb:
                 me = await tb.get_me()
@@ -574,19 +653,27 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await context.bot.send_message(chat_id, "❌ That token does not work. Please check it and try again. (/cancel)")
             return
 
-        if not db.set_token(uid, text, me.username):
-            await context.bot.send_message(chat_id, "❌ This bot is already in use by someone else.")
+        bot_id = db.add_bot(uid, text, me.username)
+        if bot_id is None:
+            await context.bot.send_message(chat_id, "❌ This bot is already added (by you or by someone else).")
             return
 
         context.user_data.pop("awaiting", None)
-        if workers.is_running(uid):
-            await workers.start(uid, drop_pending=True)  # restart with the new token
         await context.bot.send_message(
             chat_id,
-            f"✅ Bot saved: @{me.username}\n\n"
-            f"Now add @{me.username} as an admin to both your source and destination channels.",
+            f"✅ Bot added: @{me.username}\n\n"
+            f"Now add @{me.username} as an admin to your source and destination channels, "
+            "then set the channels below.",
         )
-        await send_menu(context, chat_id, uid)
+        await send_bot_menu(context, chat_id, bot_id)
+        return
+
+    # ---- everything else is a setting of one bot ----
+    bot_id = context.user_data.get("bot_id")
+    cfg = _own_bot(uid, bot_id) if bot_id else None
+    if not cfg:
+        context.user_data.pop("awaiting", None)
+        await send_home(context, chat_id, uid)
         return
 
     # ---- button text ----
@@ -595,17 +682,17 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if not text or len(text) > 40:
             await msg.reply_text("❌ Send a text between 1 and 40 characters. (/cancel)")
             return
-        db.update(uid, button_text=text)
+        db.update_bot(bot_id, button_text=text)
         context.user_data.pop("awaiting", None)
         await msg.reply_text("✅ Button text saved.")
-        await send_menu(context, update.effective_chat.id, uid)
+        await send_bot_menu(context, chat_id, bot_id)
         return
 
     # ---- keywords ----
     if awaiting == "kw":
         text = (msg.text or "").strip()
         if text.lower() in ("-", "off", "clear"):
-            db.update(uid, keywords=None)
+            db.update_bot(bot_id, keywords=None)
             await msg.reply_text("✅ Keywords removed. Every message from the source will be copied.")
         else:
             kws = parse_keywords(text)
@@ -614,10 +701,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     "❌ Send 1 to 20 keywords (max 50 characters each), separated by commas. (/cancel)"
                 )
                 return
-            db.update(uid, keywords=", ".join(kws))
+            db.update_bot(bot_id, keywords=", ".join(kws))
             await msg.reply_text("✅ Keywords saved: " + ", ".join(kws))
         context.user_data.pop("awaiting", None)
-        await send_menu(context, update.effective_chat.id, uid)
+        await send_bot_menu(context, chat_id, bot_id)
         return
 
     # ---- source / dest channels (up to 5 each) ----
@@ -645,7 +732,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if len(new) > mx:
             await msg.reply_text(
                 f"❌ You can set at most {mx} {label.lower()} channels. "
-                "Send '-' to clear the list, then add again."
+                "Send - to clear the list, then add again."
             )
             return
         other_ids = {c["id"] for c in cfg[other_key]}
@@ -653,7 +740,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             await msg.reply_text("❌ The same channel cannot be both a source and a destination.")
             return
 
-        db.update(uid, **{key: new})
+        db.update_bot(bot_id, **{key: new})
 
         notes = []
         if items and cfg["token"]:
@@ -662,29 +749,29 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     me = await tb.get_me()
                     for c in items:
                         good, m = await check_channel(tb, me.id, c["id"], need_post=(key == "dests"))
-                        name = c.get("title") or c["id"]
-                        notes.append(f"{'✅' if good else '⚠️'} {name}: {'bot is an admin' if good else m}")
+                        notes.append(
+                            f"{'✅' if good else '⚠️'} {chan_line(c)}: "
+                            f"{'bot is an admin' if good else html.escape(m)}"
+                        )
             except TelegramError:
                 pass
-        elif items:
-            notes.append("(Once you set your Bot Token, I can check the admin rights for you.)")
 
-        listing = "\n".join(f"• {c.get('title') or ''} ({c['id']})" for c in new) or "none"
-        summary = f"✅ {label} channels saved ({len(new)}/{mx}):\n{listing}"
+        summary = f"✅ <b>{label} channels saved</b> ({len(new)}/{mx}):{chan_block(new)}"
         if notes:
             summary += "\n\n" + "\n".join(notes)
 
         if mode == "add":
             # stay in this step so more channels can be added by forwarding
             await msg.reply_text(
-                summary + "\n\nForward a post from another channel to add it, or tap « Menu when you are done.",
-                reply_markup=back_markup(),
+                summary + "\n\nForward a post from another channel to add it, or tap « Settings when you are done.",
+                reply_markup=back_markup(bot_id),
+                parse_mode=HTML,
             )
             return
 
         context.user_data.pop("awaiting", None)
-        await msg.reply_text(summary)
-        await send_menu(context, update.effective_chat.id, uid)
+        await msg.reply_text(summary, parse_mode=HTML)
+        await send_bot_menu(context, chat_id, bot_id)
         return
 
 
@@ -700,9 +787,9 @@ async def post_init(app: Application) -> None:
     workers = WorkerManager(notify)
     app.bot_data["workers"] = workers
 
-    ids = db.enabled_user_ids()
-    for uid in ids:
-        await workers.start(uid)
+    ids = db.enabled_bot_ids()
+    for bid in ids:
+        await workers.start(bid)
     log.info("Resumed %d user bot(s)", len(ids))
     await admin.setup_commands(app.bot)  # command menu: set automatically, no BotFather needed
 
